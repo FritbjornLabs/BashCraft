@@ -96,6 +96,11 @@ class TestBashCraft(unittest.TestCase):
         self.assertEqual(res["status"], "approval_required")
         self.assertIn("laptop-01", res["approval"]["source_node"])
 
+    def test_cli_main(self):
+        from bashcraft.cli import main
+        rc = main(["status"])
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
