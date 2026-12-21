@@ -399,6 +399,27 @@ class TestRemoteAdminIntervention(unittest.TestCase):
             called_argv = m_sudo.call_args[0][0]
             self.assertIn("-tt", called_argv)
             self.assertIn("sudo dmesg -T | tail -n 10", called_argv[-1])
+            self.assertIn("$HOME/.local/bin", called_argv[-1])
+
+        # Interactive AI CLIs (`agy`, `opencode`, `gemini`) auto-allocate PTY (-tt)
+        # while info flags (`agy --version`) stay fast non-TTY
+        with patch("bashcraft.tunnel_shell.subprocess.run", return_value=MagicMock(returncode=0)) as m_agy:
+            self.assertTrue(shell.handle_line("agy"))
+            called_argv = m_agy.call_args[0][0]
+            self.assertIn("-tt", called_argv)
+            self.assertIn("$HOME/.local/bin", called_argv[-1])
+
+        self.assertFalse(shell._needs_interactive_tty("agy --version"))
+        self.assertTrue(shell._needs_interactive_tty("agy"))
+        self.assertTrue(shell._needs_interactive_tty("opencode"))
+        self.assertTrue(shell._needs_interactive_tty("python3"))
+        self.assertFalse(shell._needs_interactive_tty("python3 -c 'print(1)'"))
+
+        # Bare `reconnect` works in STANDBY mode
+        shell.connected = False
+        with patch.object(shell, "connect_tunnel", return_value=True) as m_rec:
+            self.assertTrue(shell.handle_line("reconnect"))
+            m_rec.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -116,6 +116,7 @@ BUILTIN_COMPLETIONS: Tuple[str, ...] = (
     ":help",
     ":shell",
     ":ssh",
+    ":tty ",
     ":sudo ",
     ":kernel",
     ":services",
@@ -214,26 +215,71 @@ class BashCraftTunnelShell:
         stripped = cmd.strip()
         if not stripped:
             return False
-        first = stripped.split(None, 1)[0]
-        if first in ("sudo", "pkexec", "su", "vim", "vi", "nano", "htop", "top", "btop", "less", "more", "man", "watch", "tmux", "screen"):
+        parts = stripped.split()
+        first = os.path.basename(parts[0])
+        args = parts[1:]
+        # Non-interactive info flags (e.g. `agy --version`, `opencode --help`)
+        if args and all(a in ("-h", "--help", "-V", "--version", "version", "status", "list", "--list") for a in args):
+            return False
+        # Full-screen / TUI / interactive AI CLI / privilege tools
+        if first in (
+            "agy",
+            "antigravity",
+            "opencode",
+            "gemini",
+            "qwen",
+            "claude",
+            "codex",
+            "sudo",
+            "pkexec",
+            "su",
+            "ssh",
+            "vim",
+            "vi",
+            "nvim",
+            "nano",
+            "emacs",
+            "htop",
+            "top",
+            "btop",
+            "less",
+            "more",
+            "man",
+            "watch",
+            "tmux",
+            "screen",
+            "nmtui",
+            "alsamixer",
+            "mc",
+            "fzf",
+            "sqlite3",
+            "psql",
+            "mysql",
+            "gdb",
+        ):
+            return True
+        # Bare shells / language REPLs (when invoked without non-interactive flags/scripts)
+        if first in ("bash", "sh", "zsh", "fish", "python", "python3", "ipython", "node", "irb") and not args:
             return True
         if re.search(r"\b(journalctl|tail)\b.*\s-[A-Za-z]*f\b", stripped):
             return True
         if re.search(r"\bdmesg\b.*\s-[A-Za-z]*w\b", stripped):
             return True
+        if first in ("apt", "apt-get") and args and args[0] in ("install", "upgrade", "dist-upgrade", "full-upgrade", "remove", "purge"):
+            return True
         return False
 
     def _wrap_remote_cmd(self, clean_cmd: str, *, marker: Optional[str] = None) -> str:
         """
-        Wrap a validated remote command so it runs inside `self.remote_cwd`
-        (preserving `OLDPWD` for `cd -`) and optionally reports the resulting `pwd`.
+        Wrap a validated remote command so it has the user's standard ~/.local/bin & /snap/bin PATH,
+        runs inside `self.remote_cwd` (preserving `OLDPWD` for `cd -`), and optionally reports `pwd`.
         """
-        prefix_parts: List[str] = []
+        prefix_parts: List[str] = ['export PATH="$HOME/.local/bin:/usr/local/bin:/snap/bin:$PATH"']
         if self.prev_remote_cwd:
             prefix_parts.append(f"OLDPWD={shlex.quote(self.prev_remote_cwd)}")
         if self.remote_cwd:
             prefix_parts.append(f"cd -- {shlex.quote(self.remote_cwd)} 2>/dev/null || cd ~")
-        prefix = ("; ".join(prefix_parts) + "\n") if prefix_parts else ""
+        prefix = "; ".join(prefix_parts) + "\n"
         if marker is None:
             return f"{prefix}{clean_cmd}"
         return (
@@ -459,6 +505,10 @@ class BashCraftTunnelShell:
                 proc = subprocess.run(argv, check=False)
                 rc = proc.returncode
                 preview = "(interactive PTY command)"
+                if rc == 0:
+                    self.connected = True
+                elif rc == 255:
+                    self.close_tunnel_socket(lease)
             except OSError as exc:
                 rc = 127
                 preview = f"SSH execution failed: {exc}"
@@ -479,9 +529,12 @@ class BashCraftTunnelShell:
                 preview = (out + ("\n" + err if err else "")).strip() or f"(cwd={self._short_cwd()}, exit={rc})"
                 if rc == 0:
                     self.connected = True
+                elif rc == 255:
+                    # Clean up potentially wedged ControlMaster socket after Wi-Fi drop
+                    self.close_tunnel_socket(lease)
             except subprocess.TimeoutExpired:
                 rc = 124
-                preview = "Remote command timed out after 45s (tip: use :shell or :sudo for long/interactive commands)."
+                preview = "Remote command timed out after 45s (tip: prefix with `:tty <cmd>` or use `:shell` for interactive programs)."
                 self._out(_c("1;31", preview))
             except OSError as exc:
                 rc = 127
@@ -850,7 +903,7 @@ class BashCraftTunnelShell:
                     self._out(f"  {idx:2d}. [rc={entry.get('returncode')}] {entry.get('command')}")
             return True
 
-        if line == ":reconnect":
+        if line == ":reconnect" or (line == "reconnect" and not self.connected):
             self.close_tunnel_socket(lease)
             self.connect_tunnel()
             return True
@@ -877,6 +930,17 @@ class BashCraftTunnelShell:
 
         if line in (":shell", ":ssh"):
             self._run_interactive_pty_shell()
+            return True
+
+        if line.startswith(":tty ") or line.startswith(":i "):
+            sub_cmd = line.split(" ", 1)[1].strip()
+            if not sub_cmd:
+                self._out("Usage: :tty <remote command>  (forces full interactive PTY allocation)")
+                return True
+            try:
+                self._run_remote_cmd(sub_cmd, tty=True)
+            except RemoteAdminError as exc:
+                self._out(_c("1;31", f"[BLOCKED] {exc}"))
             return True
 
         if line.startswith(":sudo "):
