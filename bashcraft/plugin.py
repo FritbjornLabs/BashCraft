@@ -11,6 +11,11 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .carrier import CLICarrier, CarrierType
+from .remote_admin import (
+    DEFAULT_TTL_MINUTES,
+    RemoteAdminError,
+    RemoteAdminManager,
+)
 
 DISALLOWED_SUBSTRINGS = (
     ";rm -rf /",
@@ -36,9 +41,11 @@ class BashCraftPlugin:
         self,
         skill_executor: Any = None,
         preferred_carrier: Optional[CarrierType] = None,
+        remote_admin: Optional[RemoteAdminManager] = None,
     ):
         self.carrier = CLICarrier(preferred_carrier=preferred_carrier)
         self.skill_executor = skill_executor
+        self.remote_admin = remote_admin or RemoteAdminManager()
         self._local_history: List[Dict[str, Any]] = []
 
     def attach_unity_executor(self, executor: Any) -> None:
@@ -47,34 +54,58 @@ class BashCraftPlugin:
         self._register_skill_spec(executor)
 
     def _register_skill_spec(self, executor: Any) -> None:
-        """Injects the 'bashcraft_exec' SkillSpec into Unity's catalog if not present."""
+        """Injects 'bashcraft_exec' and 'bashcraft_remote_terminal' SkillSpecs into Unity's catalog if not present."""
         if executor is None:
             return
 
         catalog = getattr(executor, "catalog", None)
-        if catalog is None or "bashcraft_exec" in catalog:
+        if catalog is None:
             return
 
         try:
             from fritshield_unity.skillset import SkillSpec
 
-            spec = SkillSpec(
-                id="bashcraft_exec",
-                title="BashCraft Carrier: Execute Managed Command",
-                category="IT Carrier",
-                description="Run an IT support CLI command through the active carrier (OpenCode/Antigravity/Bash) with mandatory operator approval.",
-                role="host",
-                risk="privileged",
-                requires_root=True,
-                params_schema={
-                    "cmd": "CLI shell command string to execute",
-                    "requires_root": "Whether root privilege via pkexec is needed (default True)",
-                    "source_node": "Originating node or mobile device ID",
-                    "carrier": "Optional carrier harness override (opencode, antigravity, bash)",
-                },
-                examples=("run upgrade script", "bashcraft_exec"),
-            )
-            catalog["bashcraft_exec"] = spec
+            if "bashcraft_exec" not in catalog:
+                catalog["bashcraft_exec"] = SkillSpec(
+                    id="bashcraft_exec",
+                    title="BashCraft Carrier: Execute Managed Command",
+                    category="IT Carrier",
+                    description="Run an IT support CLI command through the active carrier (OpenCode/Antigravity/Bash) with mandatory operator approval.",
+                    role="host",
+                    risk="privileged",
+                    requires_root=True,
+                    params_schema={
+                        "cmd": "CLI shell command string to execute",
+                        "requires_root": "Whether root privilege via pkexec is needed (default True)",
+                        "source_node": "Originating node or mobile device ID",
+                        "carrier": "Optional carrier harness override (opencode, antigravity, bash)",
+                    },
+                    examples=("run upgrade script", "bashcraft_exec"),
+                )
+
+            if "bashcraft_remote_terminal" not in catalog:
+                catalog["bashcraft_remote_terminal"] = SkillSpec(
+                    id="bashcraft_remote_terminal",
+                    title="BashCraft: Remote Admin Terminal Intervention",
+                    category="IT Carrier",
+                    description=(
+                        "Open an ephemeral, time-boxed, key-only LAN SSH admin terminal (or audited recovery command) "
+                        "to a paired node when automated AI recovery fails. Strictly human-operator approved."
+                    ),
+                    role="host",
+                    risk="privileged",
+                    requires_root=True,
+                    params_schema={
+                        "node_id": "Target paired node_id",
+                        "host_target": "Optional LAN IP or .local mDNS hostname (auto-resolved from Hive snapshot if omitted)",
+                        "ssh_user": "Remote SSH username (default: current host user)",
+                        "ssh_port": "SSH port (default: 22)",
+                        "ttl_minutes": "Ephemeral session lease duration in minutes (1-60, default 15)",
+                        "remote_cmd": "Optional single audited recovery command instead of interactive terminal",
+                        "reason": "Operational justification for remote admin intervention",
+                    },
+                    examples=("bashcraft remote aaron-HP-Laptop-14-fq0xxx", "open remote terminal to node"),
+                )
         except ImportError:
             pass
 
@@ -161,3 +192,103 @@ class BashCraftPlugin:
             "output": out,
             "carrier": self.carrier.active_carrier.value,
         }
+
+    # --- Integrated Remote Admin Intervention (Section 6) ---
+
+    def request_remote_intervention(
+        self,
+        node_id: str,
+        *,
+        host_target: Optional[str] = None,
+        ssh_user: Optional[str] = None,
+        ssh_port: int = 22,
+        ttl_minutes: int = DEFAULT_TTL_MINUTES,
+        reason: str = "AI recovery failed — operator remote terminal intervention",
+        requested_by: str = "operator",
+        remote_cmd: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Stage an ephemeral, time-boxed remote admin terminal / recovery session
+        to a paired node. Always requires explicit human operator approval.
+        """
+        lease = self.remote_admin.request_intervention(
+            node_id,
+            host_target=host_target,
+            ssh_user=ssh_user,
+            ssh_port=ssh_port,
+            ttl_minutes=ttl_minutes,
+            reason=reason,
+            requested_by=requested_by,
+            remote_cmd=remote_cmd,
+        )
+
+        params: Dict[str, Any] = {
+            "session_id": lease.session_id,
+            "node_id": lease.node_id,
+            "host_target": lease.host_target,
+            "ssh_user": lease.ssh_user,
+            "ssh_port": lease.ssh_port,
+            "ttl_minutes": lease.ttl_minutes,
+            "reason": lease.reason,
+        }
+        if lease.remote_cmd:
+            params["remote_cmd"] = lease.remote_cmd
+
+        if self.skill_executor is not None:
+            self._register_skill_spec(self.skill_executor)
+            res = self.skill_executor.request_skill(
+                "bashcraft_remote_terminal",
+                params=params,
+                requested_by=lease.requested_by,
+                reason=lease.reason,
+            )
+            if isinstance(res, dict):
+                res.setdefault("session", lease.to_dict())
+            return res
+
+        return {
+            "ok": True,
+            "status": "approval_required",
+            "session": lease.to_dict(),
+            "message": (
+                f"Remote admin intervention ({lease.session_id}) to "
+                f"{lease.ssh_user}@{lease.host_target} ({lease.node_id}, TTL={lease.ttl_minutes}m) "
+                "queued for Operator Approval."
+            ),
+        }
+
+    def approve_and_launch_remote_intervention(
+        self,
+        session_id: str,
+        *,
+        approved_by: str = "host_operator",
+        identity_file: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Approve a staged remote admin lease and launch the interactive SSH terminal or recovery command."""
+        lease = self.remote_admin.approve_session(session_id, approved_by=approved_by)
+        if lease.remote_cmd:
+            return self.remote_admin.execute_remote_command(
+                lease.session_id,
+                lease.remote_cmd,
+                identity_file=identity_file,
+                dry_run=dry_run,
+            )
+        return self.remote_admin.launch_interactive_terminal(
+            lease.session_id,
+            identity_file=identity_file,
+            dry_run=dry_run,
+        )
+
+    def revoke_remote_intervention(
+        self,
+        session_id: str,
+        *,
+        revoked_by: str = "host_operator",
+        reason: str = "Revoked by operator",
+    ) -> Dict[str, Any]:
+        lease = self.remote_admin.revoke_session(session_id, revoked_by=revoked_by, reason=reason)
+        return {"ok": True, "session": lease.to_dict()}
+
+    def list_remote_sessions(self, *, include_closed: bool = False) -> List[Dict[str, Any]]:
+        return self.remote_admin.list_sessions(include_closed=include_closed)

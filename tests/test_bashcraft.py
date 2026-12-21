@@ -102,5 +102,150 @@ class TestBashCraft(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class TestRemoteAdminIntervention(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.ledger = self.tmp_dir / "remote_admin_ledger.jsonl"
+        self.state = self.tmp_dir / "remote_admin_sessions.json"
+        self.snapshot = self.tmp_dir / "hive_snapshot.json"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _make_mgr(self):
+        from bashcraft.remote_admin import RemoteAdminManager
+        return RemoteAdminManager(
+            audit_ledger_path=self.ledger,
+            state_file_path=self.state,
+            hive_snapshot_path=self.snapshot,
+        )
+
+    def test_lan_target_and_injection_validation(self):
+        from bashcraft.remote_admin import RemoteAdminError, validate_lan_target, validate_remote_command
+
+        self.assertEqual(validate_lan_target("192.168.1.42"), "192.168.1.42")
+        self.assertEqual(validate_lan_target("10.0.0.5"), "10.0.0.5")
+        self.assertEqual(validate_lan_target("aaron-laptop.local"), "aaron-laptop.local")
+
+        # Reject public IP, public FQDN, SSH option injection, and whitespace
+        for bad in ("8.8.8.8", "evil.example.com", "-oProxyCommand=id", "user@192.168.1.5", "192.168.1.5;id"):
+            with self.assertRaises(RemoteAdminError, msg=f"Should reject {bad!r}"):
+                validate_lan_target(bad)
+
+        # Pull-only boundary & destructive patterns blocked
+        for bad_cmd in ("git push origin main", "./release.sh", "sync-all-repos.py --sync", "rm -rf /", "mkfs.ext4 /dev/sda"):
+            with self.assertRaises(RemoteAdminError, msg=f"Should reject {bad_cmd!r}"):
+                validate_remote_command(bad_cmd)
+
+        self.assertEqual(validate_remote_command("systemctl status fritnet-client-ai"), "systemctl status fritnet-client-ai")
+
+    def test_resolve_peer_ip_from_hive_snapshot(self):
+        import json
+        from bashcraft.remote_admin import resolve_node_target
+
+        self.snapshot.write_text(
+            json.dumps({
+                "connected_nodes": [
+                    {"node_id": "aaron-HP-Laptop-14-fq0xxx", "hostname": "aaron-HP-Laptop-14-fq0xxx", "peer_ip": "192.168.1.77"}
+                ]
+            }),
+            encoding="utf-8",
+        )
+        host, src = resolve_node_target("aaron-HP-Laptop-14-fq0xxx", hive_snapshot_path=self.snapshot)
+        self.assertEqual(host, "192.168.1.77")
+        self.assertEqual(src, "hive_snapshot_peer_ip")
+
+        # Fallback to mDNS for unknown node
+        host2, src2 = resolve_node_target("other-node", hive_snapshot_path=self.snapshot)
+        self.assertEqual(host2, "other-node.local")
+        self.assertEqual(src2, "mdns_fallback")
+
+    def test_lease_lifecycle_human_only_approval_expiry_and_audit_chain(self):
+        from bashcraft.remote_admin import RemoteAdminError
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.1.77",
+            ssh_user="aaron",
+            ttl_minutes=10,
+            reason="AI recovery failed on client daemon",
+            requested_by="ai:unity_router",
+            now=1000.0,
+        )
+        self.assertEqual(lease.status, "pending_approval")
+        self.assertTrue(lease.ai_recommended)
+
+        # Unapproved session cannot launch
+        with self.assertRaises(RemoteAdminError):
+            mgr.launch_interactive_terminal(lease.session_id, dry_run=True, now=1001.0)
+
+        # AI cannot self-approve
+        with self.assertRaises(RemoteAdminError):
+            mgr.approve_session(lease.session_id, approved_by="ai:ollama", now=1002.0)
+
+        # Human approves
+        approved = mgr.approve_session(lease.session_id, approved_by="host_operator", now=1005.0)
+        self.assertEqual(approved.status, "active")
+        self.assertEqual(approved.expires_at, 1605.0)
+
+        # Dry-run interactive launch builds strict key-only SSH argv
+        launch = mgr.launch_interactive_terminal(lease.session_id, dry_run=True, now=1010.0)
+        self.assertTrue(launch["ok"])
+        argv = launch["argv"]
+        self.assertIn("PubkeyAuthentication=yes", argv)
+        self.assertIn("PasswordAuthentication=no", argv)
+        self.assertIn("--", argv)
+        self.assertIn("aaron@192.168.1.77", argv)
+
+        # Dry-run one-shot command builds BatchMode=yes SSH argv
+        cmd_res = mgr.execute_remote_command(
+            lease.session_id, "systemctl status fritnet-client-ai", dry_run=True, now=1015.0
+        )
+        self.assertTrue(cmd_res["ok"])
+        self.assertIn("BatchMode=yes", cmd_res["argv"])
+
+        # After TTL passes, lease automatically expires and refuses further execution
+        with self.assertRaises(RemoteAdminError):
+            mgr.execute_remote_command(lease.session_id, "uptime", dry_run=True, now=1700.0)
+        self.assertEqual(mgr.get_session(lease.session_id, now=1700.0).status, "expired")
+
+        # Audit chain verifies cleanly
+        ok, count, _msg = mgr.verify_audit_chain()
+        self.assertTrue(ok)
+        self.assertGreaterEqual(count, 5)
+
+        # Tampering breaks the hash chain
+        text = self.ledger.read_text(encoding="utf-8")
+        self.ledger.write_text(text.replace("aaron-HP-Laptop-14-fq0xxx", "tampered-node", 1), encoding="utf-8")
+        ok_tampered, _, _ = mgr.verify_audit_chain()
+        self.assertFalse(ok_tampered)
+
+    def test_plugin_routes_remote_intervention_to_unity_executor(self):
+        executor = MockSkillExecutor()
+        mgr = self._make_mgr()
+        plugin = BashCraftPlugin(skill_executor=executor, remote_admin=mgr)
+
+        res = plugin.request_remote_intervention(
+            "laptop-01",
+            host_target="192.168.1.55",
+            ssh_user="admin",
+            ttl_minutes=15,
+            reason="Manual recovery after failed suite update",
+        )
+        self.assertEqual(res["status"], "approval_required")
+        self.assertEqual(len(executor.requested), 1)
+        self.assertEqual(executor.requested[0]["skill_id"], "bashcraft_remote_terminal")
+        self.assertEqual(executor.requested[0]["params"]["host_target"], "192.168.1.55")
+        self.assertIn("session", res)
+
+        # Revocation works cleanly
+        rev = plugin.revoke_remote_intervention(res["session"]["session_id"])
+        self.assertTrue(rev["ok"])
+        self.assertEqual(rev["session"]["status"], "revoked")
+
+
 if __name__ == "__main__":
     unittest.main()
