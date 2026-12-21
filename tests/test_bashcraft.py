@@ -340,6 +340,66 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         self.assertFalse(shell.handle_line("uptime"))
         self.assertTrue(any("SESSION ENDED" in o for o in outputs))
 
+    def test_tunnel_shell_persists_remote_cwd_and_auto_tty_for_sudo(self):
+        from unittest.mock import MagicMock, patch
+        from bashcraft.tunnel_shell import BashCraftTunnelShell
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "alice-workstation-01",
+            host_target="192.0.2.115",
+            ssh_user="alice",
+            ttl_minutes=15,
+            reason="Stateful CWD test",
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator")
+
+        outputs = []
+        shell = BashCraftTunnelShell(mgr, lease.session_id, output_fn=outputs.append)
+        shell.remote_home = "/home/alice"
+        shell.remote_cwd = "/home/alice"
+
+        def _fake_ssh(argv, **kwargs):
+            # Extract sentinel marker from the wrapped remote command and simulate cd / dir
+            remote_script = argv[-1]
+            marker = None
+            for line in remote_script.splitlines():
+                if "__BC_CWD_" in line:
+                    start = line.index("__BC_CWD_")
+                    marker = line[start : start + 23]
+                    break
+            if "cd sentinel-stack" in remote_script and marker:
+                return MagicMock(returncode=0, stdout=f"\n{marker}/home/alice/sentinel-stack\n", stderr="")
+            if "\ndir\n" in remote_script and marker:
+                self.assertIn("cd -- /home/alice/sentinel-stack", remote_script)
+                return MagicMock(returncode=0, stdout=f"README.md\ninstall.sh\n{marker}/home/alice/sentinel-stack\n", stderr="")
+            if "cd -" in remote_script and marker:
+                self.assertIn("OLDPWD=/home/alice", remote_script)
+                return MagicMock(returncode=0, stdout=f"/home/alice\n{marker}/home/alice\n", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("bashcraft.tunnel_shell.subprocess.run", side_effect=_fake_ssh):
+            self.assertTrue(shell.handle_line("cd sentinel-stack"))
+            self.assertEqual(shell.remote_cwd, "/home/alice/sentinel-stack")
+            self.assertEqual(shell._short_cwd(), "~/sentinel-stack")
+            # Silent successful cd must not spam "(exit 0, no output)"
+            self.assertEqual(outputs, [])
+
+            self.assertTrue(shell.handle_line("dir"))
+            self.assertTrue(any("README.md" in o for o in outputs))
+
+            outputs.clear()
+            self.assertTrue(shell.handle_line("cd -"))
+            self.assertEqual(shell.remote_cwd, "/home/alice")
+            self.assertEqual(shell._short_cwd(), "~")
+
+        # `sudo ...` automatically allocates interactive PTY (-tt)
+        with patch("bashcraft.tunnel_shell.subprocess.run", return_value=MagicMock(returncode=0)) as m_sudo:
+            self.assertTrue(shell.handle_line("sudo dmesg -T | tail -n 10"))
+            called_argv = m_sudo.call_args[0][0]
+            self.assertIn("-tt", called_argv)
+            self.assertIn("sudo dmesg -T | tail -n 10", called_argv[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

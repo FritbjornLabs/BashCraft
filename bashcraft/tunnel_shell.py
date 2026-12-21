@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -191,9 +192,73 @@ class BashCraftTunnelShell:
         self.control_sock = _control_socket_path(session_id)
         self.connected = False
         self.last_connect_error = ""
+        self.remote_home: str = ""
+        self.remote_cwd: str = ""
+        self.prev_remote_cwd: str = ""
+        self.local_cwd: Path = Path.home()
         self._recent_outputs: List[Dict[str, Any]] = []
         self._ai_suggestions: List[str] = []
         self._running = True
+
+    def _short_cwd(self) -> str:
+        if not self.remote_cwd:
+            return "~"
+        if self.remote_home and self.remote_cwd == self.remote_home:
+            return "~"
+        if self.remote_home and self.remote_cwd.startswith(self.remote_home + "/"):
+            return "~" + self.remote_cwd[len(self.remote_home):]
+        return self.remote_cwd
+
+    @staticmethod
+    def _needs_interactive_tty(cmd: str) -> bool:
+        stripped = cmd.strip()
+        if not stripped:
+            return False
+        first = stripped.split(None, 1)[0]
+        if first in ("sudo", "pkexec", "su", "vim", "vi", "nano", "htop", "top", "btop", "less", "more", "man", "watch", "tmux", "screen"):
+            return True
+        if re.search(r"\b(journalctl|tail)\b.*\s-[A-Za-z]*f\b", stripped):
+            return True
+        if re.search(r"\bdmesg\b.*\s-[A-Za-z]*w\b", stripped):
+            return True
+        return False
+
+    def _wrap_remote_cmd(self, clean_cmd: str, *, marker: Optional[str] = None) -> str:
+        """
+        Wrap a validated remote command so it runs inside `self.remote_cwd`
+        (preserving `OLDPWD` for `cd -`) and optionally reports the resulting `pwd`.
+        """
+        prefix_parts: List[str] = []
+        if self.prev_remote_cwd:
+            prefix_parts.append(f"OLDPWD={shlex.quote(self.prev_remote_cwd)}")
+        if self.remote_cwd:
+            prefix_parts.append(f"cd -- {shlex.quote(self.remote_cwd)} 2>/dev/null || cd ~")
+        prefix = ("; ".join(prefix_parts) + "\n") if prefix_parts else ""
+        if marker is None:
+            return f"{prefix}{clean_cmd}"
+        return (
+            f"{prefix}"
+            f"{clean_cmd}\n"
+            f"__bc_rc=$?\n"
+            f"printf '\\n{marker}%s\\n' \"$(pwd)\"\n"
+            f"exit $__bc_rc"
+        )
+
+    def _extract_cwd_marker(self, raw_stdout: str, marker: str) -> str:
+        """Strip the trailing CWD sentinel line from stdout and update remote_cwd."""
+        idx = raw_stdout.rfind(marker)
+        if idx == -1:
+            return raw_stdout.rstrip()
+        before = raw_stdout[:idx]
+        after = raw_stdout[idx + len(marker):]
+        new_cwd = after.splitlines()[0].strip() if after else ""
+        if new_cwd.startswith("/"):
+            if self.remote_cwd and new_cwd != self.remote_cwd:
+                self.prev_remote_cwd = self.remote_cwd
+            self.remote_cwd = new_cwd
+            if not self.remote_home:
+                self.remote_home = new_cwd
+        return before.rstrip()
 
     def _reload_lease(self) -> Optional[RemoteSessionLease]:
         """Reload persisted session state so HUD revocations take effect immediately."""
@@ -236,7 +301,7 @@ class BashCraftTunnelShell:
             mux_flags.insert(0, "-tt")
         argv = base[:sep_idx] + mux_flags + base[sep_idx:]
         if remote_cmd is not None:
-            argv.append(validate_remote_command(remote_cmd))
+            argv.append(remote_cmd)
         return argv
 
     def close_tunnel_socket(self, lease: Optional[RemoteSessionLease] = None) -> None:
@@ -277,14 +342,22 @@ class BashCraftTunnelShell:
             lease,
             interactive=False,
             allocate_tty=False,
-            remote_cmd="uname -n && uname -sr",
+            remote_cmd="uname -n && uname -sr && pwd",
         )
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=12, check=False)
             if proc.returncode == 0:
                 self.connected = True
                 self.last_connect_error = ""
-                info = " | ".join(ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip())
+                lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                if lines and lines[-1].startswith("/"):
+                    self.remote_home = lines[-1]
+                    if not self.remote_cwd:
+                        self.remote_cwd = self.remote_home
+                    info_lines = lines[:-1] or lines
+                else:
+                    info_lines = lines
+                info = " | ".join(info_lines)
                 self._out(_c("1;32", f"[TUNNEL ONLINE] Connected to {lease.ssh_user}@{lease.host_target}:{lease.ssh_port} ({info})"))
                 self._record_context("connect_probe", 0, info)
                 return True
@@ -372,13 +445,16 @@ class BashCraftTunnelShell:
     def _run_remote_cmd(self, cmd: str, *, tty: bool = False) -> int:
         lease = self._require_live_lease()
         clean_cmd = validate_remote_command(cmd)
+        use_tty = tty or self._needs_interactive_tty(clean_cmd)
+        marker = None if use_tty else f"__BC_CWD_{secrets.token_hex(6)}__"
+        wrapped_cmd = self._wrap_remote_cmd(clean_cmd, marker=marker)
         argv = self._base_ssh_argv(
             lease,
-            interactive=tty,
-            allocate_tty=tty,
-            remote_cmd=clean_cmd,
+            interactive=use_tty,
+            allocate_tty=use_tty,
+            remote_cmd=wrapped_cmd,
         )
-        if tty:
+        if use_tty:
             try:
                 proc = subprocess.run(argv, check=False)
                 rc = proc.returncode
@@ -391,15 +467,16 @@ class BashCraftTunnelShell:
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=45, check=False)
                 rc = proc.returncode
-                out = (proc.stdout or "").rstrip()
+                raw_out = proc.stdout or ""
+                out = self._extract_cwd_marker(raw_out, marker) if marker else raw_out.rstrip()
                 err = (proc.stderr or "").rstrip()
                 if out:
                     self._out(out)
                 if err:
                     self._out(_c("0;33", err))
-                if not out and not err:
-                    self._out(_c("0;90", f"(exit {rc}, no output)"))
-                preview = (out + ("\n" + err if err else "")).strip() or "(no output)"
+                if not out and not err and rc != 0:
+                    self._out(_c("0;90", f"(exit {rc})"))
+                preview = (out + ("\n" + err if err else "")).strip() or f"(cwd={self._short_cwd()}, exit={rc})"
                 if rc == 0:
                     self.connected = True
             except subprocess.TimeoutExpired:
@@ -428,7 +505,7 @@ class BashCraftTunnelShell:
                     "node_id": lease.node_id,
                     "host_target": lease.host_target,
                     "command": clean_cmd,
-                    "tty": tty,
+                    "tty": use_tty,
                     "returncode": rc,
                 },
             )
@@ -437,8 +514,13 @@ class BashCraftTunnelShell:
 
     def _run_interactive_pty_shell(self) -> int:
         lease = self._require_live_lease()
-        argv = self._base_ssh_argv(lease, interactive=True, allocate_tty=True, remote_cmd=None)
-        self._out(_c("1;36", f"[*] Entering full interactive PTY shell on {lease.ssh_user}@{lease.host_target} (type 'exit' to return to BashCraft Tunnel)..."))
+        start_cmd = (
+            f"cd -- {shlex.quote(self.remote_cwd)} 2>/dev/null || cd ~; exec \"${{SHELL:-/bin/bash}}\" -l"
+            if self.remote_cwd
+            else None
+        )
+        argv = self._base_ssh_argv(lease, interactive=True, allocate_tty=True, remote_cmd=start_cmd)
+        self._out(_c("1;36", f"[*] Entering full interactive PTY shell on {lease.ssh_user}@{lease.host_target}:{self._short_cwd()} (type 'exit' to return to BashCraft Tunnel)..."))
         self.mgr._append_audit(
             "tunnel_pty_shell_entered",
             {"session_id": lease.session_id, "node_id": lease.node_id, "host_target": lease.host_target},
@@ -459,14 +541,27 @@ class BashCraftTunnelShell:
             "tunnel_local_cli_executed",
             {"session_id": lease.session_id, "node_id": lease.node_id, "command": clean_cmd},
         )
+        # Handle `:local cd <path>` cleanly so local navigation persists too
+        if clean_cmd == "cd" or clean_cmd.startswith("cd "):
+            target = clean_cmd[2:].strip() or str(Path.home())
+            expanded = Path(os.path.expanduser(target))
+            dest = expanded if expanded.is_absolute() else (self.local_cwd / expanded)
+            dest = dest.resolve()
+            if dest.is_dir():
+                self.local_cwd = dest
+                self._out(_c("0;36", f"[local cwd] {self.local_cwd}"))
+                return 0
+            self._out(_c("1;31", f"[local cd] Not a directory: {dest}"))
+            return 1
         env = dict(os.environ)
         env["BASHCRAFT_TUNNEL_SESSION"] = lease.session_id
         env["BASHCRAFT_TUNNEL_NODE"] = lease.node_id
         env["BASHCRAFT_TUNNEL_TARGET"] = f"{lease.ssh_user}@{lease.host_target}"
         env["BASHCRAFT_TUNNEL_HOST"] = lease.host_target
         env["BASHCRAFT_TUNNEL_USER"] = lease.ssh_user
+        env["BASHCRAFT_TUNNEL_REMOTE_CWD"] = self.remote_cwd or "~"
         try:
-            proc = subprocess.run(["/bin/bash", "-c", clean_cmd], env=env, check=False)
+            proc = subprocess.run(["/bin/bash", "-c", clean_cmd], cwd=str(self.local_cwd), env=env, check=False)
             rc = proc.returncode
         except OSError as exc:
             self._out(_c("1;31", f"Local CLI failed: {exc}"))
@@ -723,6 +818,12 @@ class BashCraftTunnelShell:
             self._out(_c("1;33", f"[REVOKED] Session {lease.session_id} revoked and SSH tunnel terminated."))
             return False
 
+        if line in ("clear", "cls", ":clear"):
+            if _USE_COLOR:
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+            return True
+
         if line == ":status":
             self._out(
                 "\n".join(
@@ -730,6 +831,8 @@ class BashCraftTunnelShell:
                         _c("1;36", f"Session {lease.session_id} [{lease.status.upper()}]"),
                         f"  Node        : {lease.node_id}",
                         f"  Target      : {lease.ssh_user}@{lease.host_target}:{lease.ssh_port}",
+                        f"  Remote CWD  : {self.remote_cwd or '~'}",
+                        f"  Local CWD   : {self.local_cwd}",
                         f"  Tunnel      : {'CONNECTED (ControlMaster)' if self.connected else 'STANDBY / DISCONNECTED'}",
                         f"  TTL Left    : {_fmt_ttl(lease.remaining_seconds())} (of {lease.ttl_minutes}m)",
                         f"  Commands Run: {len(lease.commands_run)}",
@@ -887,7 +990,7 @@ class BashCraftTunnelShell:
                     warned_low_ttl = True
                     self._out(_c("1;33", f"[WARNING] Ephemeral lease expires in {_fmt_ttl(rem)}."))
                 conn_tag = _c("1;32", "●") if self.connected else _c("1;33", "○")
-                prompt = f"{conn_tag} {_c('1;36', f'bashcraft[{lease.node_id}|{_fmt_ttl(rem)}]')} > "
+                prompt = f"{conn_tag} {_c('1;36', f'bashcraft[{lease.node_id}:{self._short_cwd()}|{_fmt_ttl(rem)}]')} > "
                 try:
                     raw = self._input(prompt)
                 except EOFError:
