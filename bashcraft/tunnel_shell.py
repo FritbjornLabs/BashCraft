@@ -130,8 +130,9 @@ BUILTIN_COMPLETIONS: Tuple[str, ...] = (
     ":bc list",
     ":carrier",
     ":carrier launch",
-    ":carrier opencode",
+    ":carrier agy",
     ":carrier antigravity",
+    ":carrier opencode",
     ":carrier bash",
     ":ai ",
     ":ask ",
@@ -449,7 +450,7 @@ class BashCraftTunnelShell:
         self._out(f"  Carrier : {self.carrier.active_carrier.value.upper()}    Audit Ledger: {self.mgr.audit_ledger_path}")
         self._out(_c("0;90", "-" * 78))
         self._out("  Remote  : <any command> | :shell (full PTY) | :sudo <cmd> | :kernel :services :audit :net :clam :triage")
-        self._out("  Local   : :local <cmd>  | :unity <cmd>      | :bc [tool]  | :carrier [launch|opencode|antigravity|bash]")
+        self._out("  Local   : :local <cmd>  | :unity <cmd>      | :bc [tool]  | :carrier [launch|agy|opencode|bash]")
         self._out("  Co-Pilot: :ai <question>| :run <n>          | :user <usr> | :status :history :revoke :help :exit")
         self._out(_c("1;36", line))
 
@@ -473,7 +474,7 @@ class BashCraftTunnelShell:
                     "    :local <cmd> / !<c> Run a local CLI command on the Host (pull-only guardrails enforced)",
                     "    :unity <cmd>        Run a FritShield Unity CLI command locally (e.g. :unity fleet status)",
                     "    :bc [list|<tool>]   List or execute local governed BashCraft IT tools",
-                    "    :carrier [name|launch] Inspect/switch carrier or launch interactive opencode/agy locally",
+                    "    :carrier [name|launch] Inspect/switch carrier (primary: agy/antigravity, fallback: opencode) or launch locally",
                     "",
                     "  Interactive AI Co-Pilot & Session Controls:",
                     "    :ai <question>      Ask local Ollama (gemma4-fast) with live tunnel + node context",
@@ -711,10 +712,12 @@ class BashCraftTunnelShell:
             proc = subprocess.run([str(bin_path)], env=env, check=False)
             self._out(_c("0;36", f"[*] Returned to BashCraft Tunnel console (carrier rc={proc.returncode})."))
             return proc.returncode
+        if tok == "agy":
+            tok = "antigravity"
         try:
             chosen = CarrierType(tok)
         except ValueError:
-            self._out("Usage: :carrier [status|opencode|antigravity|bash|launch]")
+            self._out("Usage: :carrier [status|agy|antigravity|opencode|bash|launch]")
             return 1
         if self.carrier.set_carrier(chosen):
             self._out(_c("1;32", f"[OK] Active BashCraft carrier switched to {chosen.value.upper()}."))

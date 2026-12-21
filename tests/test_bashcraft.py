@@ -57,6 +57,30 @@ class TestBashCraft(unittest.TestCase):
         root_argv = c.format_command("apt update", requires_root=True)
         self.assertEqual(root_argv, ["pkexec", "/bin/bash", "-c", "apt update"])
 
+    def test_carrier_prefers_antigravity_agy_with_opencode_fallback(self):
+        from unittest.mock import patch
+        from bashcraft.carrier import CarrierInfo
+
+        both = {
+            CarrierType.ANTIGRAVITY: CarrierInfo(CarrierType.ANTIGRAVITY, "/usr/local/bin/agy", True),
+            CarrierType.OPENCODE: CarrierInfo(CarrierType.OPENCODE, "/snap/bin/opencode", True),
+            CarrierType.BASH: CarrierInfo(CarrierType.BASH, "/bin/bash", True),
+        }
+        with patch("bashcraft.carrier.detect_available_carriers", return_value=both):
+            c = CLICarrier()
+            self.assertEqual(c.active_carrier, CarrierType.ANTIGRAVITY)
+            self.assertEqual(c.format_command("diagnose host"), ["/usr/local/bin/agy", "-p", "diagnose host"])
+
+        opencode_only = {
+            CarrierType.ANTIGRAVITY: CarrierInfo(CarrierType.ANTIGRAVITY, None, False),
+            CarrierType.OPENCODE: CarrierInfo(CarrierType.OPENCODE, "/snap/bin/opencode", True),
+            CarrierType.BASH: CarrierInfo(CarrierType.BASH, "/bin/bash", True),
+        }
+        with patch("bashcraft.carrier.detect_available_carriers", return_value=opencode_only):
+            c2 = CLICarrier()
+            self.assertEqual(c2.active_carrier, CarrierType.OPENCODE)
+            self.assertEqual(c2.format_command("diagnose host"), ["/snap/bin/opencode", "run", "diagnose host"])
+
     def test_security_validation_blocks_dangerous_patterns(self):
         plugin = BashCraftPlugin()
         with self.assertRaises(BashCraftSecurityError):
