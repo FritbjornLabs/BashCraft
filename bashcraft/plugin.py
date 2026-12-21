@@ -89,8 +89,9 @@ class BashCraftPlugin:
                     title="BashCraft: Remote Admin Terminal Intervention",
                     category="IT Carrier",
                     description=(
-                        "Open an ephemeral, time-boxed, key-only LAN SSH admin terminal (or audited recovery command) "
-                        "to a paired node when automated AI recovery fails. Strictly human-operator approved."
+                        "Open an ephemeral, time-boxed, key-only LAN SSH admin terminal (with one-way Host -> Node "
+                        "`:send` file transfer over the multiplexed tunnel) to a paired node when automated AI recovery fails. "
+                        "Strictly human-operator approved."
                     ),
                     role="host",
                     risk="privileged",
@@ -105,6 +106,29 @@ class BashCraftPlugin:
                         "reason": "Operational justification for remote admin intervention",
                     },
                     examples=("bashcraft remote aaron-HP-Laptop-14-fq0xxx", "open remote terminal to node"),
+                )
+
+            if "bashcraft_send_file" not in catalog:
+                catalog["bashcraft_send_file"] = SkillSpec(
+                    id="bashcraft_send_file",
+                    title="BashCraft: Send File to Node (Host -> Node Only)",
+                    category="IT Carrier",
+                    description=(
+                        "Transfer a local Host file or directory to a paired node over the existing BashCraft "
+                        "key-only LAN SSH connection (strictly one-way Host -> Node; Node -> Host is forbidden)."
+                    ),
+                    role="host",
+                    risk="privileged",
+                    requires_root=True,
+                    params_schema={
+                        "node_id": "Target paired node_id",
+                        "session_id": "Optional active BashCraft tunnel session_id to reuse",
+                        "local_path": "Local Host file or directory path to upload",
+                        "remote_dest": "Optional remote destination path on the target node (default: remote home)",
+                        "recursive": "Recursively send directory contents (auto-enabled for directories)",
+                        "reason": "Operational justification for Host -> Node file transfer",
+                    },
+                    examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Downloads/pkg.deb /tmp/",),
                 )
         except ImportError:
             pass
@@ -283,6 +307,28 @@ class BashCraftPlugin:
             )
         return self.remote_admin.launch_tunnel_console(
             lease.session_id,
+            identity_file=identity_file,
+            dry_run=dry_run,
+        )
+
+    def send_file_to_remote_node(
+        self,
+        session_id: str,
+        local_path: str,
+        remote_dest: Optional[str] = None,
+        *,
+        recursive: bool = False,
+        preserve: bool = False,
+        identity_file: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Strictly one-way Host -> Node file upload reusing the active SSH tunnel session."""
+        return self.remote_admin.send_file_to_node(
+            session_id,
+            local_path,
+            remote_dest,
+            recursive=recursive,
+            preserve=preserve,
             identity_file=identity_file,
             dry_run=dry_run,
         )

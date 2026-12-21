@@ -7,14 +7,27 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import List, Optional
 
 from .carrier import CLICarrier, CarrierType, detect_available_carriers
 from .plugin import BashCraftPlugin
 from .remote_admin import DEFAULT_TTL_MINUTES, RemoteAdminError, RemoteAdminManager
 
+BLOCKED_REVERSE_CLI_ACTIONS = frozenset({"get", "pull", "download", "fetch", "recv", "receive"})
+
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    if raw_argv and raw_argv[0].lower() in BLOCKED_REVERSE_CLI_ACTIONS:
+        print(
+            f"[BLOCKED] Strictly one-way policy: 'bashcraft {raw_argv[0]}' is forbidden. "
+            "BashCraft only permits Host -> Node file transfers (`bashcraft send <local_path> [remote_dest]`); "
+            "Node -> Host downloads/pulls are prohibited.",
+            file=sys.stderr,
+        )
+        return 2
+
     parser = argparse.ArgumentParser(
         prog="bashcraft",
         description="BashCraft — Autonomous CLI Carrier, Remote Admin Intervention & IT Support Plugin for FritShield",
@@ -77,6 +90,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tunnel.add_argument("--state-file", dest="state_file", help="Optional custom session state file path")
     p_tunnel.add_argument("--audit-ledger", dest="audit_ledger", help="Optional custom audit ledger path")
 
+    # send (One-way Host -> Node file transfer over existing BashCraft SSH tunnel)
+    p_send = sub.add_parser(
+        "send",
+        aliases=["put", "upload"],
+        help="Send local Host file(s) or folder(s) to a paired node over an active BashCraft SSH tunnel (Host -> Node ONLY)",
+    )
+    p_send.add_argument(
+        "paths",
+        nargs="+",
+        help="Local Host path(s), optionally followed by remote destination path (or use --to <remote_dest>)",
+    )
+    p_send.add_argument(
+        "--to",
+        "--dest",
+        dest="remote_dest",
+        help="Explicit remote destination path on the target node (default: remote home '.')",
+    )
+    p_send.add_argument(
+        "--session",
+        dest="session_id",
+        help="Active BashCraft session_id (defaults to $BASHCRAFT_TUNNEL_SESSION or sole active session)",
+    )
+    p_send.add_argument(
+        "--node",
+        dest="node_id",
+        help="Target paired node_id with an active BashCraft tunnel session",
+    )
+    p_send.add_argument("-r", "--recursive", action="store_true", help="Recursively send directories (auto-enabled for folders)")
+    p_send.add_argument("-p", "--preserve", action="store_true", help="Preserve file modification times and modes")
+    p_send.add_argument("--identity", dest="identity_file", help="Optional SSH private key path")
+    p_send.add_argument("--state-file", dest="state_file", help="Optional custom session state file path")
+    p_send.add_argument("--audit-ledger", dest="audit_ledger", help="Optional custom audit ledger path")
+    p_send.add_argument("--dry-run", action="store_true", help="Validate and show transfer command without executing scp")
+    p_send.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
+
     # sessions
     p_sessions = sub.add_parser("sessions", help="List BashCraft remote admin intervention leases")
     p_sessions.add_argument("--all", dest="include_closed", action="store_true", help="Include closed/expired/revoked leases")
@@ -91,7 +139,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # audit-verify
     sub.add_parser("audit-verify", help="Verify SHA-256 hash chain integrity of the remote admin audit ledger")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     carrier = CLICarrier()
 
@@ -185,7 +233,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
 
     if args.action == "tunnel":
-        from pathlib import Path
         from .tunnel_shell import BashCraftTunnelShell
 
         mgr = RemoteAdminManager(
@@ -194,6 +241,56 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         shell = BashCraftTunnelShell(mgr, args.session_id, identity_file=args.identity_file)
         return shell.run()
+
+    if args.action in ("send", "put", "upload"):
+        mgr = RemoteAdminManager(
+            audit_ledger_path=Path(args.audit_ledger) if args.audit_ledger else None,
+            state_file_path=Path(args.state_file) if args.state_file else None,
+        )
+        try:
+            lease = mgr.find_active_session(session_id=args.session_id, node_id=args.node_id)
+            if args.remote_dest is not None:
+                local_sources = list(args.paths)
+                remote_dest: Optional[str] = args.remote_dest
+            elif len(args.paths) == 1:
+                local_sources = [args.paths[0]]
+                remote_dest = None
+            else:
+                local_sources = list(args.paths[:-1])
+                remote_dest = args.paths[-1]
+
+            result = mgr.send_file_to_node(
+                lease.session_id,
+                local_sources,
+                remote_dest,
+                recursive=bool(args.recursive),
+                preserve=bool(args.preserve),
+                identity_file=args.identity_file,
+                dry_run=bool(args.dry_run),
+            )
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                if result.get("ok"):
+                    mux = "reused existing SSH ControlMaster" if result.get("reused_control_master") else str(result.get("protocol") or "dry-run")
+                    sha = result.get("sha256")
+                    sha_part = f", sha256={sha[:16]}..." if sha else ""
+                    prefix = "[DRY-RUN Host -> Node]" if result.get("dry_run") else "[SENT Host -> Node]"
+                    print(
+                        f"{prefix} {', '.join(result['local_paths'])} -> "
+                        f"{result['ssh_user']}@{result['host_target']}:{result['remote_dest']} "
+                        f"(session={result['session_id']}, files={result['file_count']}, "
+                        f"bytes={result['total_bytes']}{sha_part}, transport={mux})"
+                    )
+                else:
+                    print(f"[ERROR] {result.get('output') or 'Transfer failed'}", file=sys.stderr)
+            return 0 if result.get("ok") else 1
+        except RemoteAdminError as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"[BLOCKED] {exc}", file=sys.stderr)
+            return 2
 
     if args.action == "sessions":
         mgr = RemoteAdminManager()

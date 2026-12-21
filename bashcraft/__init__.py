@@ -14,8 +14,12 @@ from .remote_admin import (
     RemoteAdminError,
     RemoteAdminManager,
     RemoteSessionLease,
+    control_socket_path,
     resolve_node_target,
     validate_lan_target,
+    validate_local_transfer_source,
+    validate_no_reverse_transfer,
+    validate_remote_transfer_dest,
 )
 
 __all__ = [
@@ -26,8 +30,12 @@ __all__ = [
     "RemoteAdminError",
     "RemoteAdminManager",
     "RemoteSessionLease",
+    "control_socket_path",
     "detect_available_carriers",
     "resolve_node_target",
     "validate_lan_target",
+    "validate_local_transfer_source",
+    "validate_no_reverse_transfer",
+    "validate_remote_transfer_dest",
     "__version__",
 ]

@@ -445,6 +445,262 @@ class TestRemoteAdminIntervention(unittest.TestCase):
             self.assertTrue(shell.handle_line("reconnect"))
             m_rec.assert_called_once()
 
+    def test_one_way_host_to_node_transfer_validation_and_hardening(self):
+        import os
+        from bashcraft.remote_admin import (
+            RemoteAdminError,
+            validate_local_transfer_source,
+            validate_no_reverse_transfer,
+            validate_remote_transfer_dest,
+        )
+
+        # Valid local file and folder
+        good_file = self.tmp_dir / "package.deb"
+        good_file.write_bytes(b"deb-content-12345")
+        good_dir = self.tmp_dir / "bundle"
+        good_dir.mkdir()
+        (good_dir / "notes.txt").write_text("hello node", encoding="utf-8")
+
+        self.assertEqual(validate_local_transfer_source(good_file), good_file.resolve())
+        self.assertEqual(validate_local_transfer_source(good_dir), good_dir.resolve())
+
+        # Reject remote source specs, flag injection, missing files, maintainer scripts & private keys
+        for bad_src in (
+            "aaron@192.168.12.115:/etc/passwd",
+            "192.168.12.115:secret.txt",
+            "scp://aaron@192.168.12.115/tmp/x",
+            "sftp://aaron@192.168.12.115/tmp/x",
+            "-oProxyCommand=id",
+            str(self.tmp_dir / "does_not_exist.txt"),
+        ):
+            with self.assertRaises(RemoteAdminError, msg=f"Should reject local source {bad_src!r}"):
+                validate_local_transfer_source(bad_src)
+
+        for forbidden_name in ("release.sh", "mirror_sftp.py", "sync-all-repos.py", "id_ed25519", "id_rsa"):
+            fp = self.tmp_dir / forbidden_name
+            fp.write_text("secret", encoding="utf-8")
+            with self.assertRaises(RemoteAdminError, msg=f"Should block forbidden file {forbidden_name}"):
+                validate_local_transfer_source(fp)
+
+        # Symlink inside directory pointing to forbidden file is caught
+        sneaky_dir = self.tmp_dir / "sneaky_dir"
+        sneaky_dir.mkdir()
+        os.symlink(self.tmp_dir / "id_ed25519", sneaky_dir / "innocent.txt")
+        with self.assertRaises(RemoteAdminError):
+            validate_local_transfer_source(sneaky_dir)
+
+        # Remote destination normalization & guardrails
+        self.assertEqual(
+            validate_remote_transfer_dest(None, default_dir="/home/aaron/Downloads", remote_home="/home/aaron"),
+            "/home/aaron/Downloads",
+        )
+        self.assertEqual(
+            validate_remote_transfer_dest("~/incoming/pkg.deb", remote_home="/home/aaron"),
+            "/home/aaron/incoming/pkg.deb",
+        )
+        self.assertEqual(
+            validate_remote_transfer_dest("sub/", default_dir="/home/aaron/Downloads"),
+            "/home/aaron/Downloads/sub/",
+        )
+        for bad_dest in (
+            "-oProxyCommand=id",
+            "other@192.168.1.9:/tmp/x",
+            "scp://192.168.1.9/tmp/x",
+            "/tmp/a;rm -rf /",
+            "/dev/sda",
+            "/proc/sys/kernel",
+            "/etc/shadow",
+            "/tmp/release.sh",
+        ):
+            with self.assertRaises(RemoteAdminError, msg=f"Should reject remote dest {bad_dest!r}"):
+                validate_remote_transfer_dest(bad_dest)
+
+        # One-way :local command validator blocks Node -> Host pulls while permitting safe Host commands
+        for bad_local in (
+            "sftp aaron@192.168.12.115",
+            "scp aaron@192.168.12.115:/etc/hosts .",
+            "scp -P 22 $BASHCRAFT_TUNNEL_TARGET:/home/aaron/secret.txt ./loot.txt",
+            "rsync -av aaron@192.168.12.115:/home/aaron/docs/ ./loot/",
+            "scp -3 a@192.168.1.2:/x b@192.168.1.3:/y",
+            "ssh -R 9000:127.0.0.1:22 aaron@192.168.12.115",
+            "ssh aaron@192.168.12.115 'cat /etc/passwd' > loot.txt",
+            "ssh aaron@192.168.12.115 'tar cz /etc' | tar xz",
+            "curl http://192.168.12.115:8000/secret -o loot",
+        ):
+            with self.assertRaises(RemoteAdminError, msg=f"Should block reverse local command {bad_local!r}"):
+                validate_no_reverse_transfer(bad_local, host_target="192.168.12.115")
+
+        for ok_local in (
+            "ls -la",
+            "ssh-add -l",
+            "ssh-copy-id aaron@192.168.12.115",
+            "curl -fsS http://127.0.0.1:8797/api/v1/health",
+            "scp ./package.deb aaron@192.168.12.115:/tmp/",
+        ):
+            self.assertEqual(validate_no_reverse_transfer(ok_local, host_target="192.168.12.115"), ok_local)
+
+    def test_send_file_reuses_existing_ssh_control_master_and_audits(self):
+        from unittest.mock import MagicMock, patch
+        from bashcraft.remote_admin import RemoteAdminError
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.12.115",
+            ssh_user="aaron",
+            ttl_minutes=15,
+            reason="One-way transfer test",
+            now=3000.0,
+        )
+
+        payload_file = self.tmp_dir / "installer.deb"
+        payload_file.write_bytes(b"fritshield-node-deb-payload")
+
+        # Cannot transfer before operator approval
+        with self.assertRaises(RemoteAdminError):
+            mgr.send_file_to_node(lease.session_id, payload_file, "/tmp/", dry_run=True, now=3001.0)
+
+        mgr.approve_session(lease.session_id, approved_by="host_operator", now=3005.0)
+
+        # Hardened SSH & SCP argv include transport lockdowns and ControlMaster socket reuse
+        ssh_argv = mgr.build_ssh_argv(lease, interactive=True)
+        for opt in ("ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "Tunnel=no", "PermitLocalCommand=no"):
+            self.assertIn(opt, ssh_argv)
+
+        fake_sock = self.tmp_dir / f"bc-{lease.session_id}.sock"
+        fake_sock.write_text("mock-socket", encoding="utf-8")
+
+        dry = mgr.send_file_to_node(
+            lease.session_id,
+            payload_file,
+            "/tmp/installer.deb",
+            control_sock=fake_sock,
+            dry_run=True,
+            now=3010.0,
+        )
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["direction"], "host_to_node")
+        self.assertIn("-B", dry["argv"])
+        self.assertIn("ForwardAgent=no", dry["argv"])
+        self.assertIn("ClearAllForwardings=yes", dry["argv"])
+        self.assertIn(f"ControlPath={fake_sock}", dry["argv"])
+        self.assertEqual(dry["argv"][-2], str(payload_file.resolve()))
+        self.assertEqual(dry["argv"][-1], "aaron@192.168.12.115:/tmp/installer.deb")
+        self.assertEqual(len(dry["sha256"]), 64)
+
+        # Real mocked send verifies live ControlMaster check & reuse + audit chain + legacy -O fallback
+        calls = []
+
+        def _mock_run(argv, **kwargs):
+            calls.append(argv)
+            if "-O" in argv and "check" in argv:
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if argv[0].endswith("scp") and "-O" not in argv:
+                return MagicMock(returncode=1, stdout="", stderr="subsystem request failed on channel 0")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("bashcraft.remote_admin.subprocess.run", side_effect=_mock_run):
+            res = mgr.send_file_to_node(
+                lease.session_id,
+                payload_file,
+                "/home/aaron/My Docs/installer.deb",
+                control_sock=fake_sock,
+                now=3012.0,
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["reused_control_master"])
+        self.assertEqual(res["protocol"], "scp_legacy_over_ssh_mux")
+        self.assertEqual(len(calls), 3)  # ssh -O check, scp SFTP attempt, scp -O fallback
+        self.assertIn("-O", calls[2])
+        self.assertIn("aaron@192.168.12.115:'/home/aaron/My Docs/installer.deb'", calls[2][-1])
+
+        # Verify lease tracks transfers and SHA-256 audit chain remains intact
+        updated = mgr.get_session(lease.session_id, now=3015.0)
+        self.assertEqual(len(updated.transfers), 1)
+        self.assertEqual(updated.transfers[0]["direction"], "host_to_node")
+        ok_chain, count, _ = mgr.verify_audit_chain()
+        self.assertTrue(ok_chain)
+        self.assertGreaterEqual(count, 4)
+
+    def test_tunnel_shell_send_command_and_blocks_reverse_transfers(self):
+        from unittest.mock import MagicMock, patch
+        from bashcraft.tunnel_shell import BashCraftTunnelShell
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.12.115",
+            ssh_user="aaron",
+            ttl_minutes=15,
+            reason="Tunnel one-way transfer shell test",
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator")
+
+        outputs = []
+        shell = BashCraftTunnelShell(mgr, lease.session_id, output_fn=outputs.append)
+        shell.local_cwd = self.tmp_dir
+        shell.remote_home = "/home/aaron"
+        shell.remote_cwd = "/home/aaron/Downloads"
+
+        sample = self.tmp_dir / "patch.sh"
+        sample.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+        # Node -> Host directives are strictly blocked & audited
+        for reverse_cmd in (
+            ":get /etc/passwd",
+            ":pull ~/secret.txt .",
+            ":download /var/log/syslog",
+            ":fetch notes.txt",
+            ":recv file.bin",
+            ":local sftp aaron@192.168.12.115",
+            ":local scp aaron@192.168.12.115:/etc/hosts .",
+        ):
+            outputs.clear()
+            self.assertTrue(shell.handle_line(reverse_cmd))
+            self.assertTrue(any("BLOCKED" in o for o in outputs), f"Expected BLOCKED for {reverse_cmd}")
+
+        # `:send patch.sh` reuses tunnel ControlMaster socket & defaults remote_dest to remote_cwd
+        with patch("bashcraft.remote_admin.subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as m_scp:
+            outputs.clear()
+            self.assertTrue(shell.handle_line(":send patch.sh"))
+            called_argv = m_scp.call_args[0][0]
+            self.assertTrue(called_argv[0].endswith("scp"))
+            self.assertIn(f"ControlPath={shell.control_sock}", called_argv)
+            self.assertEqual(called_argv[-2], str(sample.resolve()))
+            self.assertEqual(called_argv[-1], "aaron@192.168.12.115:/home/aaron/Downloads")
+            self.assertTrue(any("SENT Host -> Node" in o for o in outputs))
+
+        # `:history` and `:status` reflect the transfer
+        outputs.clear()
+        self.assertTrue(shell.handle_line(":history"))
+        self.assertTrue(any("patch.sh" in o for o in outputs))
+        outputs.clear()
+        self.assertTrue(shell.handle_line(":status"))
+        self.assertTrue(any("Transfers Sent: 1" in o for o in outputs))
+
+        # CLI `bashcraft send --dry-run` works and `bashcraft get` / `pull` are blocked
+        from bashcraft.cli import main
+
+        rc_blocked = main(["get", "aaron@192.168.12.115:/etc/passwd"])
+        self.assertEqual(rc_blocked, 2)
+        rc_pull = main(["pull", "/tmp/x"])
+        self.assertEqual(rc_pull, 2)
+        rc_send = main(
+            [
+                "send",
+                str(sample),
+                "/tmp/patch.sh",
+                "--session",
+                lease.session_id,
+                "--state-file",
+                str(self.state),
+                "--audit-ledger",
+                str(self.ledger),
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_send, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
