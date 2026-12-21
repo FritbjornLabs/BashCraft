@@ -1,8 +1,9 @@
 """
 Integrated Remote Admin Intervention for BashCraft.
 
-Provides ephemeral, time-boxed, key-only LAN SSH terminal and recovery command
-intervention when AI/automated recovery fails on a paired FritShield node.
+Provides ephemeral, time-boxed, key-only LAN SSH terminal, recovery command
+intervention, and strictly one-way Host -> Node file transfer over the
+multiplexed SSH tunnel when AI/automated recovery fails on a paired FritShield node.
 
 Security model:
 - Strictly human-operator initiated / approved (never AI-autonomous).
@@ -10,9 +11,13 @@ Security model:
   pivoting and SSH option injection (leading '-' rejected, '--' enforced).
 - Key-only SSH authentication (PasswordAuthentication=no,
   KbdInteractiveAuthentication=no, PubkeyAuthentication=yes).
+- Strict transport lockdown (ForwardAgent=no, ForwardX11=no,
+  ClearAllForwardings=yes, Tunnel=no, PermitLocalCommand=no).
+- Strictly one-way Host -> Node file transfers over the existing ControlMaster
+  SSH connection (Node -> Host downloads/pulls are forbidden and audited).
 - Zero-shell execution (shell=False) for all subprocess invocations.
 - Pull-only boundary & destructive-pattern guardrails enforced on one-shot
-  remote recovery commands.
+  remote recovery commands and local transfer sources.
 - Tamper-evident SHA-256 hash-chained JSONL audit log for every lease event.
 """
 
@@ -23,16 +28,20 @@ import hashlib
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import secrets
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -51,6 +60,50 @@ PULL_ONLY_FORBIDDEN_TOKENS = (
     "mirror_sftp.py",
     "sync-all-repos.py",
     "git push",
+)
+
+FORBIDDEN_TRANSFER_BASENAMES = frozenset(
+    {
+        "release.sh",
+        "sync-status.sh",
+        "mirror_sftp.py",
+        "sync-all-repos.py",
+        "shadow",
+        "gshadow",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+)
+
+SENSITIVE_HOST_PATHS: Tuple[Path, ...] = (
+    Path("/etc/shadow"),
+    Path("/etc/gshadow"),
+    Path("/etc/sudoers"),
+    Path("/etc/sudoers.d"),
+    Path("/etc/sentinel-healer/hive_tokens"),
+    Path("/etc/sentinel-healer/vault"),
+)
+
+FORBIDDEN_REMOTE_DEST_PREFIXES = ("/dev", "/proc", "/sys")
+FORBIDDEN_REMOTE_DEST_EXACT = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/sudoers"})
+MAX_TRANSFER_WALK_ENTRIES = 10000
+
+SSH_HARDENING_OPTIONS: Tuple[str, ...] = (
+    "-o", "PubkeyAuthentication=yes",
+    "-o", "PasswordAuthentication=no",
+    "-o", "KbdInteractiveAuthentication=no",
+    "-o", "ChallengeResponseAuthentication=no",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
+    "-o", "ClearAllForwardings=yes",
+    "-o", "Tunnel=no",
+    "-o", "PermitLocalCommand=no",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=30",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "StrictHostKeyChecking=accept-new",
 )
 
 DISALLOWED_REMOTE_PATTERNS = (
@@ -98,6 +151,7 @@ class RemoteSessionLease:
     remote_cmd: Optional[str] = None
     pid: Optional[int] = None
     commands_run: List[Dict[str, Any]] = field(default_factory=list)
+    transfers: List[Dict[str, Any]] = field(default_factory=list)
 
     def is_expired(self, *, now: Optional[float] = None) -> bool:
         if self.expires_at is None:
@@ -197,7 +251,422 @@ def validate_remote_command(cmd: str) -> str:
     for pattern in DISALLOWED_REMOTE_PATTERNS:
         if pattern in low:
             raise RemoteAdminError(f"Remote command contains disallowed pattern: {pattern!r}")
+    if re.search(r"(?:^|[;&|]\s*)ssh\b[^\n;&|]*(?:\s-R\b|\bremoteforward\b)", clean, re.IGNORECASE):
+        raise RemoteAdminError(
+            "Blocked by One-Way Tunnel Policy: reverse SSH forwarding (-R / RemoteForward) is forbidden."
+        )
     return clean
+
+
+def control_socket_path(session_id: str) -> Path:
+    """Return a short, user-private (0700) Unix socket path for SSH ControlMaster multiplexing."""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(session_id or ""))[:24] or "sess"
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        base = Path(xdg)
+    else:
+        base = Path(tempfile.gettempdir()) / f"bc-{os.getuid()}"
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base / f"bc-{safe_id}.sock"
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _check_single_local_path_allowed(resolved: Path) -> None:
+    """Enforce Host->Node security boundaries on a resolved local Host path."""
+    for sensitive in SENSITIVE_HOST_PATHS:
+        try:
+            sens_res = sensitive.resolve()
+        except OSError:
+            sens_res = sensitive
+        if resolved == sens_res or _is_within(resolved, sens_res):
+            raise RemoteAdminError(
+                f"Blocked: transferring protected Host security path {resolved} to a node is forbidden."
+            )
+
+    # Protect Host ~/.ssh private keys & config (allow explicit *.pub public keys only)
+    ssh_dir = Path.home() / ".ssh"
+    try:
+        ssh_dir_res = ssh_dir.resolve()
+    except OSError:
+        ssh_dir_res = ssh_dir
+    if resolved == ssh_dir_res:
+        raise RemoteAdminError("Blocked: transferring Host ~/.ssh directory to a node is forbidden.")
+    if _is_within(resolved, ssh_dir_res):
+        if not (resolved.is_file() and resolved.suffix.lower() == ".pub"):
+            raise RemoteAdminError(
+                f"Blocked: transferring Host SSH private key or config ({resolved.name}) to a node is forbidden (only *.pub keys are permitted)."
+            )
+
+    # Protect website-sentinel-agent SFTP credential .env
+    if resolved.name == ".env" and "website-sentinel-agent" in resolved.parts:
+        raise RemoteAdminError(
+            "Blocked: transferring website-sentinel-agent/.env credentials to a node is forbidden."
+        )
+
+    # Block maintainer push/release scripts and raw private key filenames
+    if resolved.name.lower() in FORBIDDEN_TRANSFER_BASENAMES:
+        raise RemoteAdminError(
+            f"Blocked by Host -> Node Security Policy: transferring {resolved.name!r} to a node is forbidden."
+        )
+
+
+def _looks_like_remote_spec(token: str) -> bool:
+    """Return True if an operand looks like a remote SCP/SFTP/rsync host:path or URI spec."""
+    tok = str(token or "").strip()
+    if not tok:
+        return False
+    low = tok.lower()
+    if low.startswith(("scp://", "sftp://", "ssh://", "rsync://")):
+        return True
+    if tok.startswith(("/", "./", "../", "~")):
+        return False
+    if re.match(r"^(?:\$\{?BASHCRAFT_TUNNEL_(?:TARGET|HOST)\}?|[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?):", tok):
+        return True
+    return False
+
+
+def validate_local_transfer_source(
+    local_path: Union[str, Path],
+    *,
+    base_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Validate a local Host file or directory for strictly one-way Host -> Node transfer.
+    Rejects remote specs, flag injection, non-regular/special devices, maintainer push
+    scripts, and Host private keys (including via symlink or directory traversal).
+    """
+    raw = str(local_path or "").strip()
+    if not raw:
+        raise RemoteAdminError("Local source path cannot be empty.")
+    if len(raw) > 1024 or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise RemoteAdminError("Local source path contains invalid characters or exceeds 1024 chars.")
+    if raw.startswith("-"):
+        raise RemoteAdminError(f"Unsafe local source path starting with '-': {raw!r}")
+
+    expanded = Path(os.path.expanduser(raw))
+    candidate = expanded if expanded.is_absolute() else ((base_dir or Path.cwd()) / expanded)
+
+    if _looks_like_remote_spec(raw) and not candidate.exists():
+        raise RemoteAdminError(
+            f"Blocked: source {raw!r} looks like a remote path. "
+            "BashCraft Tunnel strictly permits Host -> Node transfers only (Node -> Host is forbidden)."
+        )
+
+    if not candidate.exists():
+        raise RemoteAdminError(f"Local Host file or directory does not exist: {candidate}")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+        st = resolved.stat()
+    except OSError as exc:
+        raise RemoteAdminError(f"Cannot access local Host path {candidate}: {exc}") from exc
+
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        raise RemoteAdminError(
+            f"Blocked: {resolved} is not a regular file or directory (special devices/sockets/FIFOs cannot be transferred)."
+        )
+
+    _check_single_local_path_allowed(resolved)
+
+    if stat.S_ISDIR(st.st_mode):
+        checked = 0
+        for root, dirs, files in os.walk(resolved, followlinks=False):
+            root_path = Path(root)
+            for name in list(dirs) + list(files):
+                checked += 1
+                if checked > MAX_TRANSFER_WALK_ENTRIES:
+                    raise RemoteAdminError(
+                        f"Directory {resolved} exceeds safety limit ({MAX_TRANSFER_WALK_ENTRIES} entries); archive it first."
+                    )
+                entry = root_path / name
+                if entry.is_symlink():
+                    try:
+                        target = entry.resolve(strict=True)
+                    except OSError:
+                        continue
+                    _check_single_local_path_allowed(target)
+                else:
+                    _check_single_local_path_allowed(entry)
+
+    return resolved
+
+
+def validate_remote_transfer_dest(
+    remote_dest: Optional[str],
+    *,
+    default_dir: Optional[str] = None,
+    remote_home: Optional[str] = None,
+) -> str:
+    """
+    Validate and normalize a destination path on the target node for Host -> Node upload.
+    Prevents option injection, 3-way remote bouncing, shell metacharacters, and writes to
+    protected kernel/system paths.
+    """
+    raw = str(remote_dest or "").strip()
+    if not raw:
+        raw = str(default_dir or "").strip() or "."
+
+    if len(raw) > 1024 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise RemoteAdminError("Remote destination path contains control characters or exceeds 1024 chars.")
+    if raw.startswith("-"):
+        raise RemoteAdminError(f"Unsafe remote destination starting with '-': {raw!r}")
+    if "://" in raw or _looks_like_remote_spec(raw):
+        raise RemoteAdminError(
+            f"Blocked: remote destination {raw!r} must be a path on the target node (no remote URI or host bounce)."
+        )
+    for bad_meta in (";", "|", "&", "`", "$(", ">", "<"):
+        if bad_meta in raw:
+            raise RemoteAdminError(f"Unsafe character {bad_meta!r} in remote destination path: {raw!r}")
+
+    clean_home = str(remote_home or "").strip().rstrip("/")
+    clean_default = str(default_dir or "").strip()
+
+    if raw == "~":
+        raw = clean_home if clean_home.startswith("/") else "."
+    elif raw.startswith("~/"):
+        sub = raw[2:]
+        if clean_home.startswith("/"):
+            raw = f"{clean_home}/{sub}" if sub else clean_home
+        else:
+            raw = sub or "."
+    elif not raw.startswith("/") and clean_default.startswith("/"):
+        trailing_slash = raw.endswith("/")
+        joined = posixpath.normpath(posixpath.join(clean_default, raw))
+        if trailing_slash and not joined.endswith("/"):
+            joined += "/"
+        raw = joined
+
+    norm = posixpath.normpath(raw)
+    if norm in FORBIDDEN_REMOTE_DEST_EXACT or any(
+        norm == pref or norm.startswith(pref + "/") for pref in FORBIDDEN_REMOTE_DEST_PREFIXES
+    ):
+        raise RemoteAdminError(f"Blocked: refusing file transfer to protected remote system path {raw!r}.")
+
+    base_name = posixpath.basename(norm).lower()
+    if base_name in FORBIDDEN_TRANSFER_BASENAMES:
+        raise RemoteAdminError(
+            f"Blocked by Pull-Only Security Boundary: destination filename {base_name!r} is forbidden."
+        )
+
+    return raw
+
+
+def _split_shell_segments(cmd: str) -> List[Tuple[str, str]]:
+    """Split a local shell command string on top-level separators; returns [(segment, trailing_sep), ...]."""
+    segments: List[Tuple[str, str]] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == ";":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, ";"))
+                buf = []
+                i += 1
+                continue
+            if ch in ("&", "|") and i + 1 < n and cmd[i + 1] == ch:
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, ch + ch))
+                buf = []
+                i += 2
+                continue
+            if ch == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, "|"))
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append((tail, ""))
+    return segments
+
+
+def _extract_scp_rsync_positionals(args: Sequence[str], *, is_rsync: bool) -> Tuple[List[str], bool]:
+    """Extract positional source/dest operands from scp/rsync argv tokens; returns (positionals, has_three_way)."""
+    scp_val_opts = {"-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"}
+    rsync_val_opts = {
+        "-e", "--rsh", "-T", "--temp-dir", "-f", "--filter", "--exclude", "--include",
+        "--exclude-from", "--include-from", "--files-from", "--bwlimit", "--port",
+        "--chmod", "--chown", "--log-file", "--out-format", "--compare-dest",
+        "--copy-dest", "--link-dest", "--backup-dir", "--suffix",
+    }
+    val_opts = rsync_val_opts if is_rsync else scp_val_opts
+    pos: List[str] = []
+    has_three_way = False
+    after_dd = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            pos.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not is_rsync and tok == "-3":
+            has_three_way = True
+            i += 1
+            continue
+        if tok in val_opts:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+    return pos, has_three_way
+
+
+def validate_no_reverse_transfer(cmd: str, *, host_target: Optional[str] = None) -> str:
+    """
+    Enforce strictly one-way Host -> Node transfer policy on `:local` tunnel commands.
+    Blocks bidirectional sftp, Node -> Host scp/rsync pulls, reverse SSH port forwarding,
+    SSH-streamed file downloads, and direct curl/wget pulls from the target LAN node.
+    Allows normal Host admin tools (`ssh-copy-id`, `ssh-add`, `ls`, `cd`, etc.).
+    """
+    clean = validate_remote_command(cmd)
+    segments = _split_shell_segments(clean)
+    norm_host = str(host_target or "").strip().lower()
+    is_loopback_target = norm_host in ("127.0.0.1", "::1", "localhost")
+
+    for seg, trailing_sep in segments:
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+
+        # Strip leading wrappers like env / sudo / pkexec / VAR=VAL
+        t_idx = 0
+        while t_idx < len(tokens):
+            tok = tokens[t_idx]
+            base_tok = os.path.basename(tok).lower()
+            if base_tok in ("sudo", "pkexec", "env", "command", "nohup", "time"):
+                t_idx += 1
+                continue
+            if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                t_idx += 1
+                continue
+            break
+        if t_idx >= len(tokens):
+            continue
+
+        prog = os.path.basename(tokens[t_idx]).lower()
+        rest = tokens[t_idx + 1 :]
+
+        if prog == "sftp":
+            raise RemoteAdminError(
+                "Blocked by One-Way Tunnel Policy: bidirectional 'sftp' is forbidden in BashCraft Tunnel. "
+                "Use ':send <local_path> [remote_dest]' for Host -> Node file transfers."
+            )
+
+        if prog in ("scp", "rsync"):
+            pos, has_three_way = _extract_scp_rsync_positionals(rest, is_rsync=(prog == "rsync"))
+            if has_three_way:
+                raise RemoteAdminError(
+                    "Blocked by One-Way Tunnel Policy: 3-way scp (-3) is forbidden in BashCraft Tunnel."
+                )
+            sources = pos[:-1] if len(pos) >= 2 else pos
+            if any(_looks_like_remote_spec(src) for src in sources):
+                raise RemoteAdminError(
+                    f"Blocked by One-Way Tunnel Policy: Node -> Host file transfer via '{prog}' is forbidden. "
+                    "BashCraft Tunnel only permits Host -> Node transfers (use ':send <local_path> [remote_dest]')."
+                )
+
+        if prog == "ssh":
+            # Block reverse port forwarding or piping/redirecting remote SSH output to Host files
+            if any(a == "-R" or a.startswith("-R") or "remoteforward" in a.lower() for a in rest):
+                raise RemoteAdminError(
+                    "Blocked by One-Way Tunnel Policy: reverse SSH forwarding (-R / RemoteForward) is forbidden."
+                )
+            has_redirect = bool(re.search(r"(?:^|\s)\d?>>?\s*\S", seg))
+            if has_redirect or trailing_sep == "|":
+                raise RemoteAdminError(
+                    "Blocked by One-Way Tunnel Policy: redirecting or piping 'ssh' output to Host files is forbidden "
+                    "(Node -> Host transfer protection). Use ':send <local_path> [remote_dest]' for Host -> Node transfers."
+                )
+
+        if prog in ("curl", "wget") and norm_host and not is_loopback_target:
+            if norm_host in seg.lower() or "bashcraft_tunnel_host" in seg.lower():
+                raise RemoteAdminError(
+                    f"Blocked by One-Way Tunnel Policy: pulling files from target node {host_target!r} via '{prog}' is forbidden."
+                )
+
+    return clean
+
+
+def _measure_local_sources(paths: Sequence[Path]) -> Tuple[int, int, Optional[str]]:
+    """Compute (file_count, total_bytes, sha256_for_single_file) for validated local sources."""
+    file_count = 0
+    total_bytes = 0
+    for p in paths:
+        if p.is_file():
+            file_count += 1
+            total_bytes += p.stat().st_size
+        elif p.is_dir():
+            for root, _dirs, files in os.walk(p, followlinks=False):
+                for fn in files:
+                    fp = Path(root) / fn
+                    try:
+                        if not fp.is_symlink():
+                            file_count += 1
+                            total_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+    sha256_hex: Optional[str] = None
+    if len(paths) == 1 and paths[0].is_file():
+        h = hashlib.sha256()
+        with paths[0].open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        sha256_hex = h.hexdigest()
+    return file_count, total_bytes, sha256_hex
 
 
 def resolve_node_target(
@@ -395,11 +864,12 @@ class RemoteAdminManager:
             raw = json.loads(self.state_file_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return
+            valid_fields = set(RemoteSessionLease.__dataclass_fields__.keys())
             for sid, item in raw.items():
                 if not isinstance(item, dict):
                     continue
-                item.pop("remaining_seconds", None)
-                self._sessions[sid] = RemoteSessionLease(**item)
+                filtered = {k: v for k, v in item.items() if k in valid_fields}
+                self._sessions[sid] = RemoteSessionLease(**filtered)
         except Exception:
             pass
 
@@ -419,7 +889,38 @@ class RemoteAdminManager:
         if changed:
             self._save_sessions()
 
+    def _close_control_socket_locked(self, session_id: str) -> None:
+        """Tear down any live SSH ControlMaster socket for this session so revocation is immediate."""
+        sock = control_socket_path(session_id)
+        if not sock.exists():
+            return
+        lease = self._sessions.get(session_id)
+        if lease is not None:
+            ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+            try:
+                subprocess.run(
+                    [
+                        ssh_bin,
+                        "-S", str(sock),
+                        "-O", "exit",
+                        "--",
+                        f"{lease.ssh_user}@{lease.host_target}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+        try:
+            if sock.exists():
+                sock.unlink()
+        except OSError:
+            pass
+
     def _terminate_proc_locked(self, session_id: str) -> None:
+        self._close_control_socket_locked(session_id)
         proc = self._procs.pop(session_id, None)
         if proc is not None and proc.poll() is None:
             try:
@@ -656,7 +1157,9 @@ class RemoteAdminManager:
     ) -> List[str]:
         """
         Build a zero-shell key-only SSH argument vector for an approved session lease.
-        Enforces PubkeyAuthentication=yes, PasswordAuthentication=no, and '--' delimiter.
+        Enforces PubkeyAuthentication=yes, PasswordAuthentication=no, strict forwarding
+        lockdowns (ForwardAgent=no, ForwardX11=no, ClearAllForwardings=yes, Tunnel=no),
+        and '--' delimiter.
         """
         target = validate_lan_target(lease.host_target)
         user = validate_ssh_user(lease.ssh_user)
@@ -667,22 +1170,7 @@ class RemoteAdminManager:
             ssh_bin,
             "-p",
             str(port),
-            "-o",
-            "PubkeyAuthentication=yes",
-            "-o",
-            "PasswordAuthentication=no",
-            "-o",
-            "KbdInteractiveAuthentication=no",
-            "-o",
-            "ChallengeResponseAuthentication=no",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
+            *SSH_HARDENING_OPTIONS,
         ]
         if not interactive:
             argv.extend(["-o", "BatchMode=yes"])
@@ -696,6 +1184,354 @@ class RemoteAdminManager:
         if remote_cmd is not None:
             argv.append(validate_remote_command(remote_cmd))
         return argv
+
+    def build_scp_upload_argv(
+        self,
+        lease: RemoteSessionLease,
+        local_sources: Sequence[Path],
+        remote_dest: str,
+        *,
+        recursive: bool = False,
+        preserve: bool = False,
+        identity_file: Optional[str] = None,
+        control_sock: Optional[Path] = None,
+        use_legacy_scp: bool = False,
+    ) -> List[str]:
+        """
+        Build a zero-shell, strictly one-way Host -> Node `scp` argv reusing the
+        session's multiplexed SSH ControlMaster socket when available.
+        Every source is a verified absolute local Host path (starting with '/'),
+        and the destination is always `<user>@<lan_target>:<remote_dest>`, making
+        Node -> Host downloads structurally impossible.
+        """
+        if not local_sources:
+            raise RemoteAdminError("At least one local Host source path is required.")
+
+        target = validate_lan_target(lease.host_target)
+        user = validate_ssh_user(lease.ssh_user)
+        port = validate_ssh_port(lease.ssh_port)
+
+        scp_bin = shutil.which("scp") or "/usr/bin/scp"
+        argv: List[str] = [
+            scp_bin,
+            "-P",
+            str(port),
+            "-B",
+            *SSH_HARDENING_OPTIONS,
+        ]
+        if use_legacy_scp:
+            argv.append("-O")
+        if recursive:
+            argv.append("-r")
+        if preserve:
+            argv.append("-p")
+        if control_sock is not None:
+            argv.extend(
+                [
+                    "-o", "ControlMaster=auto",
+                    "-o", f"ControlPath={control_sock}",
+                    "-o", "ControlPersist=120s",
+                ]
+            )
+        if identity_file:
+            clean_id = str(identity_file).strip()
+            if clean_id.startswith("-"):
+                raise RemoteAdminError(f"Invalid SSH identity_file: {identity_file!r}")
+            argv.extend(["-i", clean_id, "-o", "IdentitiesOnly=yes"])
+
+        argv.append("--")
+        for src in local_sources:
+            resolved = Path(src)
+            if not resolved.is_absolute():
+                raise RemoteAdminError(f"Local source must be an absolute Host path: {src}")
+            argv.append(str(resolved))
+
+        formatted_dest = shlex.quote(remote_dest) if use_legacy_scp else remote_dest
+        argv.append(f"{user}@{target}:{formatted_dest}")
+        return argv
+
+    def find_active_session(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> RemoteSessionLease:
+        """
+        Locate an active approved RemoteSessionLease by session_id, node_id,
+        BASHCRAFT_TUNNEL_SESSION env var, or sole active lease.
+        """
+        with self._lock:
+            self._expire_stale_locked(now=now)
+            sid = str(session_id or "").strip() or str(os.environ.get("BASHCRAFT_TUNNEL_SESSION") or "").strip()
+            if sid:
+                return self._require_active_lease_locked(sid, now=now)
+
+            active = [
+                lease
+                for lease in sorted(self._sessions.values(), key=lambda x: x.created_at, reverse=True)
+                if lease.status == "active"
+            ]
+            if node_id:
+                clean_nid = validate_node_id(node_id)
+                matching = [l for l in active if l.node_id == clean_nid]
+                if not matching:
+                    raise RemoteAdminError(
+                        f"No active BashCraft tunnel session for node {clean_nid!r}. "
+                        "Approve and open a tunnel first (`bashcraft remote <node_id> --approve`)."
+                    )
+                return matching[0]
+
+            if len(active) == 1:
+                return active[0]
+            if not active:
+                raise RemoteAdminError(
+                    "No active BashCraft tunnel session found. "
+                    "Approve and open a tunnel first (`bashcraft remote <node_id> --approve`)."
+                )
+            ids = ", ".join(f"{l.session_id} ({l.node_id})" for l in active[:5])
+            raise RemoteAdminError(
+                f"Multiple active BashCraft sessions ({ids}). Specify --session <session_id> or --node <node_id>."
+            )
+
+    def _check_control_socket_alive(self, lease: RemoteSessionLease, sock: Path) -> bool:
+        """Verify if an existing ControlMaster socket is live; remove stale socket files cleanly."""
+        if not sock.exists():
+            return False
+        ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+        try:
+            probe = subprocess.run(
+                [
+                    ssh_bin,
+                    "-S", str(sock),
+                    "-O", "check",
+                    "--",
+                    f"{lease.ssh_user}@{lease.host_target}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return True
+        except Exception:
+            pass
+        # Stale/dead socket — unlink so ControlMaster=auto can establish cleanly
+        try:
+            if sock.exists():
+                sock.unlink()
+        except OSError:
+            pass
+        return False
+
+    def send_file_to_node(
+        self,
+        session_id: str,
+        local_paths: Union[str, Path, Sequence[Union[str, Path]]],
+        remote_dest: Optional[str] = None,
+        *,
+        base_dir: Optional[Path] = None,
+        default_remote_dir: Optional[str] = None,
+        remote_home: Optional[str] = None,
+        recursive: bool = False,
+        preserve: bool = False,
+        identity_file: Optional[str] = None,
+        control_sock: Optional[Path] = None,
+        timeout_sec: float = 300.0,
+        stream_progress: bool = False,
+        dry_run: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Transfer one or more local Host files/directories to the paired node over
+        the active session's existing multiplexed key-only LAN SSH connection.
+        Strictly one-way (Host -> Node ONLY); Node -> Host transfers are forbidden.
+        """
+        raw_list: List[Union[str, Path]]
+        if isinstance(local_paths, (str, Path)):
+            raw_list = [local_paths]
+        else:
+            raw_list = list(local_paths)
+        if not raw_list:
+            raise RemoteAdminError("At least one local Host file or directory must be specified.")
+
+        try:
+            validated_sources = [validate_local_transfer_source(p, base_dir=base_dir) for p in raw_list]
+            clean_dest = validate_remote_transfer_dest(
+                remote_dest,
+                default_dir=default_remote_dir,
+                remote_home=remote_home,
+            )
+        except RemoteAdminError as exc:
+            self._append_audit(
+                "file_transfer_blocked",
+                {
+                    "session_id": session_id,
+                    "direction": "host_to_node",
+                    "local_paths": [str(p) for p in raw_list],
+                    "remote_dest": str(remote_dest or ""),
+                    "reason": str(exc),
+                },
+            )
+            raise
+
+        use_recursive = bool(recursive) or any(p.is_dir() for p in validated_sources)
+        file_count, total_bytes, sha256_hex = _measure_local_sources(validated_sources)
+
+        with self._lock:
+            lease = self._require_active_lease_locked(session_id, now=now)
+            sock = control_sock if control_sock is not None else control_socket_path(lease.session_id)
+            scp_argv = self.build_scp_upload_argv(
+                lease,
+                validated_sources,
+                clean_dest,
+                recursive=use_recursive,
+                preserve=preserve,
+                identity_file=identity_file,
+                control_sock=sock,
+                use_legacy_scp=False,
+            )
+            if dry_run:
+                self._append_audit(
+                    "file_transfer_dry_run",
+                    {
+                        "session_id": lease.session_id,
+                        "node_id": lease.node_id,
+                        "host_target": lease.host_target,
+                        "direction": "host_to_node",
+                        "local_paths": [str(p) for p in validated_sources],
+                        "remote_dest": clean_dest,
+                        "recursive": use_recursive,
+                        "file_count": file_count,
+                        "total_bytes": total_bytes,
+                        "sha256": sha256_hex,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "direction": "host_to_node",
+                    "session_id": lease.session_id,
+                    "node_id": lease.node_id,
+                    "host_target": lease.host_target,
+                    "ssh_user": lease.ssh_user,
+                    "local_paths": [str(p) for p in validated_sources],
+                    "remote_dest": clean_dest,
+                    "recursive": use_recursive,
+                    "file_count": file_count,
+                    "total_bytes": total_bytes,
+                    "sha256": sha256_hex,
+                    "control_socket": str(sock),
+                    "argv": scp_argv,
+                }
+
+        reused_mux = self._check_control_socket_alive(lease, sock)
+        protocol = "sftp_over_ssh_mux" if reused_mux else "sftp_over_ssh"
+        t0 = time.monotonic()
+        used_argv = scp_argv
+
+        try:
+            if stream_progress:
+                proc = subprocess.run(used_argv, timeout=timeout_sec, check=False)
+                rc = proc.returncode
+                combined = "(streamed progress)" if rc == 0 else f"scp exited rc={rc}"
+            else:
+                proc = subprocess.run(used_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                rc = proc.returncode
+                out = (proc.stdout or "").strip()
+                err = (proc.stderr or "").strip()
+                combined = (out + ("\n" + err if err else "")).strip()
+
+                # Automatic legacy SCP (-O) fallback if target sshd has no SFTP subsystem,
+                # still strictly Host -> Node and still reusing the same ControlMaster socket.
+                low_err = combined.lower()
+                if rc != 0 and any(
+                    tok in low_err for tok in ("subsystem request failed", "sftp-server", "sftp subsystem")
+                ):
+                    used_argv = self.build_scp_upload_argv(
+                        lease,
+                        validated_sources,
+                        clean_dest,
+                        recursive=use_recursive,
+                        preserve=preserve,
+                        identity_file=identity_file,
+                        control_sock=sock,
+                        use_legacy_scp=True,
+                    )
+                    proc2 = subprocess.run(used_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                    rc = proc2.returncode
+                    out2 = (proc2.stdout or "").strip()
+                    err2 = (proc2.stderr or "").strip()
+                    combined = (out2 + ("\n" + err2 if err2 else "")).strip()
+                    protocol = "scp_legacy_over_ssh_mux" if reused_mux else "scp_legacy_over_ssh"
+        except subprocess.TimeoutExpired:
+            rc = 124
+            combined = f"Host -> Node file transfer timed out after {timeout_sec}s"
+        except OSError as exc:
+            rc = 127
+            combined = f"File transfer failed: {exc}"
+
+        elapsed = round(time.monotonic() - t0, 3)
+
+        with self._lock:
+            transfer_entry = {
+                "ts": round(time.time(), 3),
+                "direction": "host_to_node",
+                "local_paths": [str(p) for p in validated_sources],
+                "remote_dest": clean_dest,
+                "recursive": use_recursive,
+                "file_count": file_count,
+                "total_bytes": total_bytes,
+                "sha256": sha256_hex,
+                "reused_control_master": reused_mux,
+                "protocol": protocol,
+                "elapsed_sec": elapsed,
+                "returncode": rc,
+            }
+            lease.transfers.append(transfer_entry)
+            self._save_sessions()
+            self._append_audit(
+                "file_transfer_sent" if rc == 0 else "file_transfer_failed",
+                {
+                    "session_id": lease.session_id,
+                    "node_id": lease.node_id,
+                    "host_target": lease.host_target,
+                    "ssh_user": lease.ssh_user,
+                    "direction": "host_to_node",
+                    "local_paths": [str(p) for p in validated_sources],
+                    "remote_dest": clean_dest,
+                    "recursive": use_recursive,
+                    "file_count": file_count,
+                    "total_bytes": total_bytes,
+                    "sha256": sha256_hex,
+                    "reused_control_master": reused_mux,
+                    "protocol": protocol,
+                    "elapsed_sec": elapsed,
+                    "returncode": rc,
+                },
+            )
+
+        return {
+            "ok": rc == 0,
+            "direction": "host_to_node",
+            "session_id": lease.session_id,
+            "node_id": lease.node_id,
+            "host_target": lease.host_target,
+            "ssh_user": lease.ssh_user,
+            "local_paths": [str(p) for p in validated_sources],
+            "remote_dest": clean_dest,
+            "recursive": use_recursive,
+            "file_count": file_count,
+            "total_bytes": total_bytes,
+            "sha256": sha256_hex,
+            "reused_control_master": reused_mux,
+            "protocol": protocol,
+            "elapsed_sec": elapsed,
+            "returncode": rc,
+            "output": combined[:4000] if combined else ("(transferred)" if rc == 0 else f"(exit {rc})"),
+            "argv": used_argv,
+        }
 
     def _require_active_lease_locked(self, session_id: str, *, now: Optional[float] = None) -> RemoteSessionLease:
         self._expire_stale_locked(now=now)
