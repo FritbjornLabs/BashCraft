@@ -88,7 +88,8 @@ SENSITIVE_HOST_PATHS: Tuple[Path, ...] = (
 
 FORBIDDEN_REMOTE_DEST_PREFIXES = ("/dev", "/proc", "/sys")
 FORBIDDEN_REMOTE_DEST_EXACT = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/sudoers"})
-MAX_TRANSFER_WALK_ENTRIES = 10000
+MAX_TRANSFER_WALK_ENTRIES = 250000
+MAX_INLINE_SHA256_BYTES = 512 * 1024 * 1024  # 512 MiB threshold for single-pass large backup transfers
 
 SSH_HARDENING_OPTIONS: Tuple[str, ...] = (
     "-o", "PubkeyAuthentication=yes",
@@ -641,8 +642,17 @@ def validate_no_reverse_transfer(cmd: str, *, host_target: Optional[str] = None)
     return clean
 
 
-def _measure_local_sources(paths: Sequence[Path]) -> Tuple[int, int, Optional[str]]:
-    """Compute (file_count, total_bytes, sha256_for_single_file) for validated local sources."""
+def _measure_local_sources(
+    paths: Sequence[Path],
+    *,
+    compute_sha256: Optional[bool] = None,
+    max_inline_sha256_bytes: int = MAX_INLINE_SHA256_BYTES,
+) -> Tuple[int, int, Optional[str], bool]:
+    """
+    Compute (file_count, total_bytes, sha256_for_single_file, sha256_skipped_large_file).
+    For multi-GB backup files (> max_inline_sha256_bytes), pre-transfer hashing is skipped
+    by default unless compute_sha256=True so degraded/backup drives are read in a single pass.
+    """
     file_count = 0
     total_bytes = 0
     for p in paths:
@@ -660,13 +670,19 @@ def _measure_local_sources(paths: Sequence[Path]) -> Tuple[int, int, Optional[st
                     except OSError:
                         pass
     sha256_hex: Optional[str] = None
+    sha256_skipped_large = False
     if len(paths) == 1 and paths[0].is_file():
-        h = hashlib.sha256()
-        with paths[0].open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                h.update(chunk)
-        sha256_hex = h.hexdigest()
-    return file_count, total_bytes, sha256_hex
+        if compute_sha256 is False:
+            sha256_hex = None
+        elif compute_sha256 is None and total_bytes > max_inline_sha256_bytes:
+            sha256_skipped_large = True
+        else:
+            h = hashlib.sha256()
+            with paths[0].open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            sha256_hex = h.hexdigest()
+    return file_count, total_bytes, sha256_hex, sha256_skipped_large
 
 
 def resolve_node_target(
@@ -1250,6 +1266,80 @@ class RemoteAdminManager:
         argv.append(f"{user}@{target}:{formatted_dest}")
         return argv
 
+    def build_rsync_upload_argv(
+        self,
+        lease: RemoteSessionLease,
+        local_sources: Sequence[Path],
+        remote_dest: str,
+        *,
+        recursive: bool = False,
+        preserve: bool = False,
+        identity_file: Optional[str] = None,
+        control_sock: Optional[Path] = None,
+        stream_progress: bool = False,
+    ) -> List[str]:
+        """
+        Build a zero-shell, strictly one-way Host -> Node resumable `rsync` argv
+        (`--partial -s -t`) reusing the active SSH ControlMaster socket for
+        multi-GB backup container transfers.
+        """
+        if not local_sources:
+            raise RemoteAdminError("At least one local Host source path is required.")
+
+        rsync_bin = shutil.which("rsync")
+        if not rsync_bin:
+            raise RemoteAdminError("Local 'rsync' binary is not installed.")
+
+        target = validate_lan_target(lease.host_target)
+        user = validate_ssh_user(lease.ssh_user)
+        port = validate_ssh_port(lease.ssh_port)
+
+        ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+        rsh_argv: List[str] = [
+            ssh_bin,
+            "-p",
+            str(port),
+            "-o",
+            "BatchMode=yes",
+            *SSH_HARDENING_OPTIONS,
+        ]
+        if control_sock is not None:
+            rsh_argv.extend(
+                [
+                    "-o", "ControlMaster=auto",
+                    "-o", f"ControlPath={control_sock}",
+                    "-o", "ControlPersist=120s",
+                ]
+            )
+        if identity_file:
+            clean_id = str(identity_file).strip()
+            if clean_id.startswith("-"):
+                raise RemoteAdminError(f"Invalid SSH identity_file: {identity_file!r}")
+            rsh_argv.extend(["-i", clean_id, "-o", "IdentitiesOnly=yes"])
+
+        argv: List[str] = [
+            rsync_bin,
+            "-s",
+            "--partial",
+            "-t",
+        ]
+        if recursive:
+            argv.append("-r")
+        if preserve:
+            argv.extend(["-p", "-E"])
+        if stream_progress:
+            argv.append("--progress")
+        argv.extend(["-e", shlex.join(rsh_argv), "--"])
+
+        for src in local_sources:
+            resolved = Path(src)
+            if not resolved.is_absolute():
+                raise RemoteAdminError(f"Local source must be an absolute Host path: {src}")
+            argv.append(str(resolved))
+
+        argv.append(f"{user}@{target}:{remote_dest}")
+        return argv
+
     def find_active_session(
         self,
         *,
@@ -1336,9 +1426,11 @@ class RemoteAdminManager:
         remote_home: Optional[str] = None,
         recursive: bool = False,
         preserve: bool = False,
+        resume: bool = False,
+        verify_checksum: Optional[bool] = None,
         identity_file: Optional[str] = None,
         control_sock: Optional[Path] = None,
-        timeout_sec: float = 300.0,
+        timeout_sec: Optional[float] = None,
         stream_progress: bool = False,
         dry_run: bool = False,
         now: Optional[float] = None,
@@ -1347,6 +1439,11 @@ class RemoteAdminManager:
         Transfer one or more local Host files/directories to the paired node over
         the active session's existing multiplexed key-only LAN SSH connection.
         Strictly one-way (Host -> Node ONLY); Node -> Host transfers are forbidden.
+
+        By default (`timeout_sec=None` or `<= 0`), there is NO wall-clock timeout so
+        multi-gigabyte backup archives transfer uninterrupted until completion while
+        OpenSSH `ServerAliveInterval=30` + `ServerAliveCountMax=3` still detect dead
+        network links within ~90s. Pass `resume=True` to use resumable `rsync --partial`.
         """
         raw_list: List[Union[str, Path]]
         if isinstance(local_paths, (str, Path)):
@@ -1355,6 +1452,10 @@ class RemoteAdminManager:
             raw_list = list(local_paths)
         if not raw_list:
             raise RemoteAdminError("At least one local Host file or directory must be specified.")
+
+        eff_timeout: Optional[float] = (
+            float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else None
+        )
 
         try:
             validated_sources = [validate_local_transfer_source(p, base_dir=base_dir) for p in raw_list]
@@ -1376,12 +1477,21 @@ class RemoteAdminManager:
             )
             raise
 
-        use_recursive = bool(recursive) or any(p.is_dir() for p in validated_sources)
-        file_count, total_bytes, sha256_hex = _measure_local_sources(validated_sources)
-
+        # Verify active session lease BEFORE reading/measuring potentially huge files on disk
         with self._lock:
             lease = self._require_active_lease_locked(session_id, now=now)
             sock = control_sock if control_sock is not None else control_socket_path(lease.session_id)
+
+        use_recursive = bool(recursive) or any(p.is_dir() for p in validated_sources)
+        file_count, total_bytes, sha256_hex, sha256_skipped_large = _measure_local_sources(
+            validated_sources,
+            compute_sha256=verify_checksum,
+        )
+
+        use_rsync = bool(resume) and bool(shutil.which("rsync"))
+
+        with self._lock:
+            lease = self._require_active_lease_locked(session_id, now=now)
             scp_argv = self.build_scp_upload_argv(
                 lease,
                 validated_sources,
@@ -1391,6 +1501,20 @@ class RemoteAdminManager:
                 identity_file=identity_file,
                 control_sock=sock,
                 use_legacy_scp=False,
+            )
+            primary_argv = (
+                self.build_rsync_upload_argv(
+                    lease,
+                    validated_sources,
+                    clean_dest,
+                    recursive=use_recursive,
+                    preserve=preserve,
+                    identity_file=identity_file,
+                    control_sock=sock,
+                    stream_progress=stream_progress,
+                )
+                if use_rsync
+                else scp_argv
             )
             if dry_run:
                 self._append_audit(
@@ -1403,9 +1527,12 @@ class RemoteAdminManager:
                         "local_paths": [str(p) for p in validated_sources],
                         "remote_dest": clean_dest,
                         "recursive": use_recursive,
+                        "resumable": use_rsync,
+                        "timeout_sec": eff_timeout,
                         "file_count": file_count,
                         "total_bytes": total_bytes,
                         "sha256": sha256_hex,
+                        "sha256_skipped_large_file": sha256_skipped_large,
                     },
                 )
                 return {
@@ -1419,34 +1546,63 @@ class RemoteAdminManager:
                     "local_paths": [str(p) for p in validated_sources],
                     "remote_dest": clean_dest,
                     "recursive": use_recursive,
+                    "resumable": use_rsync,
+                    "timeout_sec": eff_timeout,
                     "file_count": file_count,
                     "total_bytes": total_bytes,
                     "sha256": sha256_hex,
+                    "sha256_skipped_large_file": sha256_skipped_large,
                     "control_socket": str(sock),
-                    "argv": scp_argv,
+                    "argv": primary_argv,
                 }
 
         reused_mux = self._check_control_socket_alive(lease, sock)
-        protocol = "sftp_over_ssh_mux" if reused_mux else "sftp_over_ssh"
+        if use_rsync:
+            protocol = "rsync_over_ssh_mux" if reused_mux else "rsync_over_ssh"
+        else:
+            protocol = "sftp_over_ssh_mux" if reused_mux else "sftp_over_ssh"
         t0 = time.monotonic()
-        used_argv = scp_argv
+        used_argv = primary_argv
 
         try:
             if stream_progress:
-                proc = subprocess.run(used_argv, timeout=timeout_sec, check=False)
+                proc = subprocess.run(used_argv, timeout=eff_timeout, check=False)
                 rc = proc.returncode
-                combined = "(streamed progress)" if rc == 0 else f"scp exited rc={rc}"
+                prog_name = "rsync" if use_rsync else "scp"
+                combined = "(streamed progress)" if rc == 0 else f"{prog_name} exited rc={rc}"
+                # If remote node lacks rsync during streamed mode, fall back cleanly to scp
+                if use_rsync and rc == 127:
+                    use_rsync = False
+                    used_argv = scp_argv
+                    protocol = "sftp_over_ssh_mux" if reused_mux else "sftp_over_ssh"
+                    proc_fb = subprocess.run(used_argv, timeout=eff_timeout, check=False)
+                    rc = proc_fb.returncode
+                    combined = "(streamed progress)" if rc == 0 else f"scp exited rc={rc}"
             else:
-                proc = subprocess.run(used_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                proc = subprocess.run(used_argv, capture_output=True, text=True, timeout=eff_timeout, check=False)
                 rc = proc.returncode
                 out = (proc.stdout or "").strip()
                 err = (proc.stderr or "").strip()
                 combined = (out + ("\n" + err if err else "")).strip()
+                low_err = combined.lower()
+
+                # Automatic fallback to scp if remote node does not have rsync installed
+                if use_rsync and rc != 0 and (
+                    rc == 127 or ("rsync" in low_err and ("not found" in low_err or "command not found" in low_err))
+                ):
+                    use_rsync = False
+                    used_argv = scp_argv
+                    protocol = "sftp_over_ssh_mux" if reused_mux else "sftp_over_ssh"
+                    proc = subprocess.run(used_argv, capture_output=True, text=True, timeout=eff_timeout, check=False)
+                    rc = proc.returncode
+                    out = (proc.stdout or "").strip()
+                    err = (proc.stderr or "").strip()
+                    combined = (out + ("\n" + err if err else "")).strip()
+                    low_err = combined.lower()
 
                 # Automatic legacy SCP (-O) fallback if target sshd has no SFTP subsystem,
                 # still strictly Host -> Node and still reusing the same ControlMaster socket.
-                low_err = combined.lower()
-                if rc != 0 and any(
+                if not use_rsync and rc != 0 and any(
                     tok in low_err for tok in ("subsystem request failed", "sftp-server", "sftp subsystem")
                 ):
                     used_argv = self.build_scp_upload_argv(
@@ -1459,7 +1615,7 @@ class RemoteAdminManager:
                         control_sock=sock,
                         use_legacy_scp=True,
                     )
-                    proc2 = subprocess.run(used_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                    proc2 = subprocess.run(used_argv, capture_output=True, text=True, timeout=eff_timeout, check=False)
                     rc = proc2.returncode
                     out2 = (proc2.stdout or "").strip()
                     err2 = (proc2.stderr or "").strip()
@@ -1467,7 +1623,7 @@ class RemoteAdminManager:
                     protocol = "scp_legacy_over_ssh_mux" if reused_mux else "scp_legacy_over_ssh"
         except subprocess.TimeoutExpired:
             rc = 124
-            combined = f"Host -> Node file transfer timed out after {timeout_sec}s"
+            combined = f"Host -> Node file transfer timed out after {eff_timeout}s"
         except OSError as exc:
             rc = 127
             combined = f"File transfer failed: {exc}"
@@ -1475,15 +1631,29 @@ class RemoteAdminManager:
         elapsed = round(time.monotonic() - t0, 3)
 
         with self._lock:
+            # Keep an active live session open with a 5-minute grace window if a long
+            # multi-GB backup transfer ran past the original session TTL.
+            if (
+                rc == 0
+                and now is None
+                and lease.status == "active"
+                and lease.expires_at is not None
+                and time.time() >= lease.expires_at - 60.0
+            ):
+                lease.expires_at = time.time() + 300.0
+
             transfer_entry = {
                 "ts": round(time.time(), 3),
                 "direction": "host_to_node",
                 "local_paths": [str(p) for p in validated_sources],
                 "remote_dest": clean_dest,
                 "recursive": use_recursive,
+                "resumable": use_rsync,
+                "timeout_sec": eff_timeout,
                 "file_count": file_count,
                 "total_bytes": total_bytes,
                 "sha256": sha256_hex,
+                "sha256_skipped_large_file": sha256_skipped_large,
                 "reused_control_master": reused_mux,
                 "protocol": protocol,
                 "elapsed_sec": elapsed,
@@ -1502,9 +1672,12 @@ class RemoteAdminManager:
                     "local_paths": [str(p) for p in validated_sources],
                     "remote_dest": clean_dest,
                     "recursive": use_recursive,
+                    "resumable": use_rsync,
+                    "timeout_sec": eff_timeout,
                     "file_count": file_count,
                     "total_bytes": total_bytes,
                     "sha256": sha256_hex,
+                    "sha256_skipped_large_file": sha256_skipped_large,
                     "reused_control_master": reused_mux,
                     "protocol": protocol,
                     "elapsed_sec": elapsed,
@@ -1522,9 +1695,12 @@ class RemoteAdminManager:
             "local_paths": [str(p) for p in validated_sources],
             "remote_dest": clean_dest,
             "recursive": use_recursive,
+            "resumable": use_rsync,
+            "timeout_sec": eff_timeout,
             "file_count": file_count,
             "total_bytes": total_bytes,
             "sha256": sha256_hex,
+            "sha256_skipped_large_file": sha256_skipped_large,
             "reused_control_master": reused_mux,
             "protocol": protocol,
             "elapsed_sec": elapsed,

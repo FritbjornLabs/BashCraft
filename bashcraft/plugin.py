@@ -114,8 +114,9 @@ class BashCraftPlugin:
                     title="BashCraft: Send File to Node (Host -> Node Only)",
                     category="IT Carrier",
                     description=(
-                        "Transfer a local Host file or directory to a paired node over the existing BashCraft "
-                        "key-only LAN SSH connection (strictly one-way Host -> Node; Node -> Host is forbidden)."
+                        "Transfer a local Host file, directory, or multi-GB backup archive to a paired node over "
+                        "the existing BashCraft key-only LAN SSH connection with no wall-clock timeout "
+                        "(strictly one-way Host -> Node; Node -> Host is forbidden)."
                     ),
                     role="host",
                     risk="privileged",
@@ -126,9 +127,10 @@ class BashCraftPlugin:
                         "local_path": "Local Host file or directory path to upload",
                         "remote_dest": "Optional remote destination path on the target node (default: remote home)",
                         "recursive": "Recursively send directory contents (auto-enabled for directories)",
+                        "resume": "Optional boolean: use resumable rsync (--partial) for large multi-GB backup archives",
                         "reason": "Operational justification for Host -> Node file transfer",
                     },
-                    examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Downloads/pkg.deb /tmp/",),
+                    examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Backups/archive.zip ~/backups/ --resume",),
                 )
         except ImportError:
             pass
@@ -319,16 +321,22 @@ class BashCraftPlugin:
         *,
         recursive: bool = False,
         preserve: bool = False,
+        resume: bool = False,
+        verify_checksum: Optional[bool] = None,
+        timeout_sec: Optional[float] = None,
         identity_file: Optional[str] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Strictly one-way Host -> Node file upload reusing the active SSH tunnel session."""
+        """Strictly one-way Host -> Node file upload reusing the active SSH tunnel session (no wall-clock timeout by default)."""
         return self.remote_admin.send_file_to_node(
             session_id,
             local_path,
             remote_dest,
             recursive=recursive,
             preserve=preserve,
+            resume=resume,
+            verify_checksum=verify_checksum,
+            timeout_sec=timeout_sec,
             identity_file=identity_file,
             dry_run=dry_run,
         )

@@ -119,6 +119,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_send.add_argument("-r", "--recursive", action="store_true", help="Recursively send directories (auto-enabled for folders)")
     p_send.add_argument("-p", "--preserve", action="store_true", help="Preserve file modification times and modes")
+    p_send.add_argument(
+        "--resume",
+        action="store_true",
+        help="Use resumable rsync (--partial) over the SSH tunnel for multi-GB backup archives",
+    )
+    p_send.add_argument(
+        "--checksum",
+        action="store_true",
+        help="Force pre-transfer SHA-256 checksum even for large files (>512 MiB)",
+    )
+    p_send.add_argument(
+        "--timeout",
+        dest="timeout_sec",
+        type=float,
+        default=0.0,
+        help="Optional wall-clock timeout in seconds (default: 0 = unlimited for multi-GB transfers)",
+    )
     p_send.add_argument("--identity", dest="identity_file", help="Optional SSH private key path")
     p_send.add_argument("--state-file", dest="state_file", help="Optional custom session state file path")
     p_send.add_argument("--audit-ledger", dest="audit_ledger", help="Optional custom audit ledger path")
@@ -259,13 +276,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 local_sources = list(args.paths[:-1])
                 remote_dest = args.paths[-1]
 
+            use_stream = (not args.as_json) and (not args.dry_run) and sys.stdout.isatty()
             result = mgr.send_file_to_node(
                 lease.session_id,
                 local_sources,
                 remote_dest,
                 recursive=bool(args.recursive),
                 preserve=bool(args.preserve),
+                resume=bool(args.resume),
+                verify_checksum=True if args.checksum else None,
                 identity_file=args.identity_file,
+                timeout_sec=args.timeout_sec if args.timeout_sec and args.timeout_sec > 0 else None,
+                stream_progress=use_stream,
                 dry_run=bool(args.dry_run),
             )
             if args.as_json:

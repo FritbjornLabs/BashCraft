@@ -701,6 +701,134 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         )
         self.assertEqual(rc_send, 0)
 
+    def test_large_backup_transfer_no_wall_clock_timeout_single_pass_and_resumable_rsync(self):
+        from unittest.mock import MagicMock, patch
+        from bashcraft.cli import main
+        from bashcraft.remote_admin import _measure_local_sources
+        from bashcraft.tunnel_shell import BashCraftTunnelShell
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.12.115",
+            ssh_user="aaron",
+            ttl_minutes=15,
+            reason="Multi-GB backup container transfer test",
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator")
+
+        archive = self.tmp_dir / "drive_backup.zip"
+        archive.write_bytes(b"PK\x03\x04mock-large-backup-archive-bytes")
+
+        # 1. Single-pass disk read for large files above threshold skips upfront SHA-256 read
+        fcount, tbytes, sha_skip, skipped_flag = _measure_local_sources(
+            [archive], compute_sha256=None, max_inline_sha256_bytes=10
+        )
+        self.assertEqual(fcount, 1)
+        self.assertEqual(tbytes, archive.stat().st_size)
+        self.assertIsNone(sha_skip)
+        self.assertTrue(skipped_flag)
+
+        # Explicit compute_sha256=True forces SHA-256 even above threshold
+        _, _, sha_forced, skipped_forced = _measure_local_sources(
+            [archive], compute_sha256=True, max_inline_sha256_bytes=10
+        )
+        self.assertEqual(len(sha_forced), 64)
+        self.assertFalse(skipped_forced)
+
+        # 2. Default transfer passes timeout=None (unlimited wall-clock for multi-GB transfers)
+        captured_timeouts = []
+
+        def _mock_unlimited_run(argv, **kwargs):
+            captured_timeouts.append((argv[0], kwargs.get("timeout", "MISSING")))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("bashcraft.remote_admin.subprocess.run", side_effect=_mock_unlimited_run):
+            res = mgr.send_file_to_node(lease.session_id, archive, "/home/aaron/backups/")
+        self.assertTrue(res["ok"])
+        self.assertIsNone(res["timeout_sec"])
+        scp_timeouts = [t for prog, t in captured_timeouts if prog.endswith("scp")]
+        self.assertEqual(scp_timeouts, [None])
+
+        # 3. Resumable `--resume` mode builds hardened one-way rsync (--partial -s -t) reusing ControlMaster
+        fake_sock = self.tmp_dir / f"bc-{lease.session_id}.sock"
+        fake_sock.write_text("mock-socket", encoding="utf-8")
+        with patch("bashcraft.remote_admin.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            dry_rsync = mgr.send_file_to_node(
+                lease.session_id,
+                archive,
+                "/home/aaron/My Backups/drive_backup.zip",
+                resume=True,
+                control_sock=fake_sock,
+                dry_run=True,
+            )
+        self.assertTrue(dry_rsync["ok"])
+        self.assertTrue(dry_rsync["resumable"])
+        self.assertIsNone(dry_rsync["timeout_sec"])
+        self.assertEqual(dry_rsync["argv"][0], "/usr/bin/rsync")
+        self.assertIn("--partial", dry_rsync["argv"])
+        self.assertIn("-s", dry_rsync["argv"])
+        rsh_idx = dry_rsync["argv"].index("-e") + 1
+        self.assertIn("ForwardAgent=no", dry_rsync["argv"][rsh_idx])
+        self.assertIn(f"ControlPath={fake_sock}", dry_rsync["argv"][rsh_idx])
+        self.assertEqual(dry_rsync["argv"][-1], "aaron@192.168.12.115:/home/aaron/My Backups/drive_backup.zip")
+
+        # 4. If remote node lacks rsync (rc=127), automatically falls back to scp over same tunnel
+        fallback_progs = []
+
+        def _mock_rsync_missing_on_node(argv, **kwargs):
+            fallback_progs.append(Path(argv[0]).name)
+            if argv[0].endswith("rsync"):
+                return MagicMock(returncode=127, stdout="", stderr="bash: rsync: command not found")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch("bashcraft.remote_admin.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"),
+            patch("bashcraft.remote_admin.subprocess.run", side_effect=_mock_rsync_missing_on_node),
+        ):
+            res_fb = mgr.send_file_to_node(
+                lease.session_id,
+                archive,
+                "/home/aaron/backups/",
+                resume=True,
+            )
+        self.assertTrue(res_fb["ok"])
+        self.assertFalse(res_fb["resumable"])
+        self.assertIn("rsync", fallback_progs)
+        self.assertIn("scp", fallback_progs)
+
+        # 5. Tunnel `:send --resume` and CLI `bashcraft send --resume` work end-to-end
+        outputs = []
+        shell = BashCraftTunnelShell(mgr, lease.session_id, output_fn=outputs.append)
+        shell.local_cwd = self.tmp_dir
+        shell.remote_home = "/home/aaron"
+        shell.remote_cwd = "/home/aaron/backups"
+        with (
+            patch("bashcraft.remote_admin.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"),
+            patch("bashcraft.remote_admin.subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as m_sh,
+        ):
+            self.assertTrue(shell.handle_line(":send --resume drive_backup.zip"))
+            self.assertTrue(m_sh.call_args[0][0][0].endswith("rsync"))
+            self.assertIsNone(m_sh.call_args[1].get("timeout"))
+            self.assertTrue(any("SENT Host -> Node" in o for o in outputs))
+
+        rc_cli = main(
+            [
+                "send",
+                "--resume",
+                str(archive),
+                "/home/aaron/backups/",
+                "--session",
+                lease.session_id,
+                "--state-file",
+                str(self.state),
+                "--audit-ledger",
+                str(self.ledger),
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_cli, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
