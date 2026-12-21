@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bashcraft"
-version = "0.1.0"
-description = "AI-Integrated IT Support & Autonomous CLI Carrier for FritShield Unity"
+version = "0.2.0"
+description = "AI-Integrated IT Support, Remote Admin Intervention & Autonomous CLI Carrier for FritShield Unity"
 readme = "README.md"
 authors = [{ name = "Fritbjorn Labs" }]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
+
+[project.scripts]
+bashcraft = "bashcraft.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

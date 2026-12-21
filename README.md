@@ -11,7 +11,8 @@ BashCraft is a modular plugin for [FritShield](https://fritbjornlabs.com/fritshi
 Modern company networks require intelligent IT triage without sacrificing operational boundaries. BashCraft allows:
 - **Autonomous CLI Carrier Switching**: Intelligently switches between OpenCode CLI and Antigravity CLI as local execution backends.
 - **Node & MobileMan Command Bridging**: Workstation nodes and mobile operators (via MobileMan) can request automated software updates, diagnostic probes, and maintenance scripts.
-- **Strict Human-in-the-Loop Operator Gate**: Any command requiring elevated privileges or system mutations pops up immediately in the FritShield Unity HUD under **Operator Approval Required** with full command inspection, audit trails, and `pkexec` password prompts.
+- **Integrated Remote Admin Intervention**: When automated AI recovery fails on a paired node, human operators can open an ephemeral, time-boxed (1–60m), key-only LAN SSH terminal or run an audited recovery command without physically walking to the machine — auto-resolving node LAN IPs / `.local` mDNS from the live Hive snapshot and logging every lifecycle event to a SHA-256 hash-chained audit ledger.
+- **Strict Human-in-the-Loop Operator Gate**: Any command requiring elevated privileges, remote terminal intervention, or system mutations pops up immediately in the FritShield Unity HUD under **Operator Approval Required** with full command inspection, audit trails, and `pkexec` password prompts.
 
 ---
 
