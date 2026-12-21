@@ -119,6 +119,7 @@ KERNEL_PRESETS: Dict[str, Tuple[str, str]] = {
 BUILTIN_COMPLETIONS: Tuple[str, ...] = (
     ":help",
     ":send ",
+    ":send --resume ",
     ":put ",
     ":upload ",
     ":lcd ",
@@ -480,8 +481,8 @@ class BashCraftTunnelShell:
                     "    :clam               Inspect remote ClamAV daemon, freshclam & scan errors",
                     "    :triage             Run compact remote health snapshot (also feeds :ai context)",
                     "",
-                    "  One-way Host -> Node file transfer (reuses this existing SSH ControlMaster tunnel):",
-                    "    :send [-r] [-p] <local_path> [remote_dest]  Send Host file/folder to the node (default dest: remote cwd)",
+                    "  One-way Host -> Node file transfer (reuses this existing SSH ControlMaster tunnel; no wall-clock timeout):",
+                    "    :send [-r] [-p] [--resume] <local_path> [remote_dest]  Send Host file/folder/backup to node",
                     "    :put / :upload      Aliases for :send (strictly Host -> Node ONLY; :get/:pull/:download are blocked)",
                     "    :lcd [path]         Change local Host working directory for :send / :local",
                     "    :lpwd / :lls [path] Print or list local Host working directory",
@@ -612,15 +613,17 @@ class BashCraftTunnelShell:
             self._out(
                 "\n".join(
                     [
-                        "Usage: :send [-r] [-p] <local_path> [remote_dest]   (aliases: :put, :upload)",
+                        "Usage: :send [-r] [-p] [--resume] [--checksum] [--timeout SEC] <local_path> [remote_dest]   (aliases: :put, :upload)",
                         "  Strictly one-way Host -> Node file transfer over this existing multiplexed SSH tunnel.",
+                        "  No wall-clock timeout by default — multi-GB backup archives run until completion.",
+                        "  Pass --resume to use resumable rsync (--partial) for large backup files.",
                         "  Node -> Host downloads/pulls are forbidden.",
                         f"  Local CWD  : {self.local_cwd}",
                         f"  Remote CWD : {self.remote_cwd or '~'}  (default destination when remote_dest is omitted)",
                         "  Examples   :",
                         "    :send ~/Downloads/fritshield-node.deb",
-                        "    :send ./notes.txt /tmp/notes.txt",
-                        "    :send -r ./bundle ~/incoming/",
+                        "    :send --resume ~/Backups/archive-40gb.zip ~/backups/",
+                        "    :send -r --resume ./bundle ~/incoming/",
                     ]
                 )
             )
@@ -634,28 +637,75 @@ class BashCraftTunnelShell:
 
         recursive = False
         preserve = False
+        resume = False
+        verify_checksum: Optional[bool] = None
+        timeout_sec: Optional[float] = None
         positionals: List[str] = []
         after_dd = False
-        for tok in tokens:
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
             if after_dd:
                 positionals.append(tok)
+                idx += 1
                 continue
             if tok == "--":
                 after_dd = True
+                idx += 1
                 continue
             if tok in ("-r", "--recursive"):
                 recursive = True
+                idx += 1
                 continue
             if tok in ("-p", "--preserve"):
                 preserve = True
+                idx += 1
+                continue
+            if tok in ("--resume", "--partial"):
+                resume = True
+                idx += 1
+                continue
+            if tok == "--checksum":
+                verify_checksum = True
+                idx += 1
+                continue
+            if tok == "--no-checksum":
+                verify_checksum = False
+                idx += 1
+                continue
+            if tok == "--timeout" and idx + 1 < len(tokens):
+                try:
+                    val = float(tokens[idx + 1])
+                    timeout_sec = val if val > 0 else None
+                except ValueError:
+                    self._out(_c("1;31", f"[ERROR] Invalid --timeout value: {tokens[idx + 1]!r}"))
+                    return 2
+                idx += 2
+                continue
+            if tok.startswith("--timeout="):
+                raw_val = tok.split("=", 1)[1]
+                try:
+                    val = float(raw_val)
+                    timeout_sec = val if val > 0 else None
+                except ValueError:
+                    self._out(_c("1;31", f"[ERROR] Invalid --timeout value: {raw_val!r}"))
+                    return 2
+                idx += 1
                 continue
             if tok.startswith("-"):
-                self._out(_c("1;31", f"[BLOCKED] Unsupported :send option {tok!r}. Allowed flags: -r, -p"))
+                self._out(
+                    _c(
+                        "1;31",
+                        f"[BLOCKED] Unsupported :send option {tok!r}. "
+                        "Allowed flags: -r, -p, --resume, --checksum, --no-checksum, --timeout SEC",
+                    )
+                )
                 return 2
             positionals.append(tok)
+            idx += 1
 
         if not positionals:
-            self._out("Usage: :send [-r] [-p] <local_path> [remote_dest]")
+            self._out("Usage: :send [-r] [-p] [--resume] [--checksum] [--timeout SEC] <local_path> [remote_dest]")
             return 2
 
         if len(positionals) == 1:
@@ -682,10 +732,11 @@ class BashCraftTunnelShell:
 
         dest_preview = remote_dest or self.remote_cwd or "~"
         transport_note = "existing SSH ControlMaster tunnel" if self.connected else "key-only LAN SSH tunnel"
+        mode_note = " [resumable rsync]" if resume else ""
         self._out(
             _c(
                 "1;36",
-                f"[*] Sending Host -> Node ({len(expanded_sources)} item(s)) -> "
+                f"[*] Sending Host -> Node{mode_note} ({len(expanded_sources)} item(s)) -> "
                 f"{lease.ssh_user}@{lease.host_target}:{dest_preview} via {transport_note}...",
             )
         )
@@ -701,8 +752,11 @@ class BashCraftTunnelShell:
                 remote_home=self.remote_home or None,
                 recursive=recursive,
                 preserve=preserve,
+                resume=resume,
+                verify_checksum=verify_checksum,
                 identity_file=self.identity_file,
                 control_sock=self.control_sock,
+                timeout_sec=timeout_sec,
                 stream_progress=use_stream,
             )
         except RemoteAdminError as exc:
@@ -713,8 +767,14 @@ class BashCraftTunnelShell:
         if res.get("ok"):
             self.connected = True
             sha = res.get("sha256")
-            sha_part = f" | SHA-256: {sha[:16]}..." if sha else ""
-            mux_label = "reused SSH ControlMaster" if res.get("reused_control_master") else str(res.get("protocol") or "ssh")
+            if sha:
+                sha_part = f" | SHA-256: {sha[:16]}..."
+            elif res.get("sha256_skipped_large_file"):
+                sha_part = " | SHA-256: single-pass (>512 MiB)"
+            else:
+                sha_part = ""
+            proto = str(res.get("protocol") or "ssh")
+            mux_label = f"{proto} (reused SSH ControlMaster)" if res.get("reused_control_master") else proto
             src_summary = ", ".join(Path(p).name for p in res.get("local_paths") or [])
             summary = (
                 f"[SENT Host -> Node] {src_summary} -> {lease.ssh_user}@{lease.host_target}:{res['remote_dest']}\n"
