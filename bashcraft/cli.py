@@ -64,7 +64,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_remote.add_argument("--approved-by", default="host_operator", help="Approving human operator label")
     p_remote.add_argument("--dry-run", action="store_true", help="Validate and show launch command without executing SSH")
+    p_remote.add_argument("--raw-ssh", action="store_true", help="Launch plain SSH window instead of specialized BashCraft Tunnel Console")
     p_remote.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
+
+    # tunnel (Specialized Pop-Up Remote Admin Tunnel Console)
+    p_tunnel = sub.add_parser(
+        "tunnel",
+        help="Run the specialized interactive BashCraft Remote Admin Tunnel console for an active session lease",
+    )
+    p_tunnel.add_argument("session_id", help="Active session_id (e.g. rem-a1b2c3d4e5f6)")
+    p_tunnel.add_argument("--identity", dest="identity_file", help="Optional SSH private key path")
+    p_tunnel.add_argument("--state-file", dest="state_file", help="Optional custom session state file path")
+    p_tunnel.add_argument("--audit-ledger", dest="audit_ledger", help="Optional custom audit ledger path")
 
     # sessions
     p_sessions = sub.add_parser("sessions", help="List BashCraft remote admin intervention leases")
@@ -139,6 +150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     approved_by=args.approved_by,
                     identity_file=args.identity_file,
                     dry_run=args.dry_run,
+                    raw_ssh=getattr(args, "raw_ssh", False),
                 )
                 if args.as_json:
                     print(json.dumps({"ok": result.get("ok", False), "session": session, "launch": result}, indent=2))
@@ -171,6 +183,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print(f"[BLOCKED] {exc}", file=sys.stderr)
             return 2
+
+    if args.action == "tunnel":
+        from pathlib import Path
+        from .tunnel_shell import BashCraftTunnelShell
+
+        mgr = RemoteAdminManager(
+            audit_ledger_path=Path(args.audit_ledger) if args.audit_ledger else None,
+            state_file_path=Path(args.state_file) if args.state_file else None,
+        )
+        shell = BashCraftTunnelShell(mgr, args.session_id, identity_file=args.identity_file)
+        return shell.run()
 
     if args.action == "sessions":
         mgr = RemoteAdminManager()

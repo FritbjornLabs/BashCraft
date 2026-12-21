@@ -264,8 +264,9 @@ class BashCraftPlugin:
         approved_by: str = "host_operator",
         identity_file: Optional[str] = None,
         dry_run: bool = False,
+        raw_ssh: bool = False,
     ) -> Dict[str, Any]:
-        """Approve a staged remote admin lease and launch the interactive SSH terminal or recovery command."""
+        """Approve a staged remote admin lease and launch the specialized pop-up tunnel CMD window or recovery command."""
         lease = self.remote_admin.approve_session(session_id, approved_by=approved_by)
         if lease.remote_cmd:
             return self.remote_admin.execute_remote_command(
@@ -274,7 +275,13 @@ class BashCraftPlugin:
                 identity_file=identity_file,
                 dry_run=dry_run,
             )
-        return self.remote_admin.launch_interactive_terminal(
+        if raw_ssh:
+            return self.remote_admin.launch_interactive_terminal(
+                lease.session_id,
+                identity_file=identity_file,
+                dry_run=dry_run,
+            )
+        return self.remote_admin.launch_tunnel_console(
             lease.session_id,
             identity_file=identity_file,
             dry_run=dry_run,

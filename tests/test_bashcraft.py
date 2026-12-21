@@ -246,6 +246,100 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         self.assertTrue(rev["ok"])
         self.assertEqual(rev["session"]["status"], "revoked")
 
+    def test_launch_tunnel_console_builds_popup_cmd_window_argv(self):
+        from unittest.mock import patch
+        from bashcraft.remote_admin import detect_terminal_emulator
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.12.115",
+            ssh_user="aaron",
+            ttl_minutes=15,
+            reason="Pop-up specialized tunnel test",
+            now=2000.0,
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator", now=2005.0)
+
+        with patch("bashcraft.remote_admin.shutil.which", side_effect=lambda name: "/usr/bin/ptyxis" if name == "ptyxis" else None):
+            det = detect_terminal_emulator()
+            self.assertIsNotNone(det)
+            self.assertEqual(det[0], "/usr/bin/ptyxis")
+            self.assertEqual(det[1], ["-s", "-T", "{title}", "--"])
+
+            launch = mgr.launch_tunnel_console(lease.session_id, dry_run=True, now=2010.0)
+            self.assertTrue(launch["ok"])
+            self.assertEqual(launch["mode"], "popup_tunnel_window")
+            argv = launch["argv"]
+            self.assertEqual(argv[0], "/usr/bin/ptyxis")
+            self.assertIn("-s", argv)
+            self.assertIn("--", argv)
+            self.assertIn("tunnel", argv)
+            self.assertIn(lease.session_id, argv)
+            # Underlying ssh_argv still strictly enforces key-only LAN auth
+            self.assertIn("PubkeyAuthentication=yes", launch["ssh_argv"])
+            self.assertIn("PasswordAuthentication=no", launch["ssh_argv"])
+
+    def test_tunnel_shell_commands_guardrails_ai_copilot_and_revocation(self):
+        from unittest.mock import MagicMock, patch
+        from bashcraft.tunnel_shell import BashCraftTunnelShell
+
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "aaron-HP-Laptop-14-fq0xxx",
+            host_target="192.168.12.115",
+            ssh_user="aaron",
+            ttl_minutes=15,
+            reason="Interactive tunnel shell test",
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator")
+
+        outputs = []
+        shell = BashCraftTunnelShell(
+            mgr,
+            lease.session_id,
+            ollama_url="http://127.0.0.1:1/unreachable",
+            output_fn=outputs.append,
+        )
+
+        # Help and status work without touching network
+        self.assertTrue(shell.handle_line(":help"))
+        self.assertTrue(any(":kernel" in o and ":local" in o for o in outputs))
+        self.assertTrue(shell.handle_line(":status"))
+        self.assertTrue(any(lease.session_id in o for o in outputs))
+
+        # Pull-only boundary & destructive commands blocked for both remote and :local
+        outputs.clear()
+        self.assertTrue(shell.handle_line("git push origin main"))
+        self.assertTrue(any("BLOCKED" in o for o in outputs))
+        outputs.clear()
+        self.assertTrue(shell.handle_line(":local ./release.sh"))
+        self.assertTrue(any("BLOCKED" in o for o in outputs))
+
+        # Remote kernel preset invokes multiplexed key-only SSH and logs audit entry
+        mock_proc = MagicMock(returncode=0, stdout="Linux aaron-HP 6.14.0\n", stderr="")
+        with patch("bashcraft.tunnel_shell.subprocess.run", return_value=mock_proc) as m_run:
+            outputs.clear()
+            self.assertTrue(shell.handle_line(":kernel"))
+            called_argv = m_run.call_args[0][0]
+            self.assertIn("PubkeyAuthentication=yes", called_argv)
+            self.assertIn("ControlMaster=auto", called_argv)
+            self.assertIn("--", called_argv)
+            self.assertIn("aaron@192.168.12.115", called_argv)
+            self.assertTrue(any("Linux aaron-HP" in o for o in outputs))
+
+        # AI Co-Pilot deterministic fallback suggests concrete runnable commands
+        outputs.clear()
+        self.assertTrue(shell.handle_line(":ai check node health"))
+        self.assertTrue(len(shell._ai_suggestions) >= 1)
+        self.assertTrue(any("AI Co-Pilot" in o for o in outputs))
+
+        # External revocation immediately stops further execution in tunnel shell
+        mgr.revoke_session(lease.session_id, revoked_by="hud_operator")
+        outputs.clear()
+        self.assertFalse(shell.handle_line("uptime"))
+        self.assertTrue(any("SESSION ENDED" in o for o in outputs))
+
 
 if __name__ == "__main__":
     unittest.main()

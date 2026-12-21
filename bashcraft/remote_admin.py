@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -62,11 +63,13 @@ DISALLOWED_REMOTE_PATTERNS = (
 )
 
 TERMINAL_EMULATORS: Tuple[Tuple[str, List[str]], ...] = (
+    ("ptyxis", ["-s", "-T", "{title}", "--"]),
     ("gnome-terminal", ["--title", "{title}", "--"]),
     ("xfce4-terminal", ["--title={title}", "-x"]),
     ("konsole", ["-p", "tabtitle={title}", "-e"]),
     ("alacritty", ["--title", "{title}", "-e"]),
     ("kitty", ["--title", "{title}"]),
+    ("xterm", ["-T", "{title}", "-e"]),
     ("x-terminal-emulator", ["-T", "{title}", "-e"]),
 )
 
@@ -230,12 +233,44 @@ def resolve_node_target(
 
 
 def detect_terminal_emulator() -> Optional[Tuple[str, List[str]]]:
-    """Find an available local desktop terminal emulator for interactive SSH sessions."""
+    """Find an available local desktop terminal emulator for interactive pop-up windows."""
     for binary, flags in TERMINAL_EMULATORS:
         path = shutil.which(binary)
-        if path:
-            return path, list(flags)
+        if not path:
+            continue
+        if binary == "x-terminal-emulator":
+            resolved_name = os.path.basename(os.path.realpath(path)).lower()
+            if resolved_name == "ptyxis":
+                return path, ["-s", "-T", "{title}", "--"]
+            if resolved_name == "gnome-terminal":
+                return path, ["--title", "{title}", "--"]
+        return path, list(flags)
     return None
+
+
+def infer_default_ssh_user(node_id: str, *, state_file_path: Path = DEFAULT_STATE_FILE) -> str:
+    """
+    Pick a smart default SSH username for a paired node:
+    1. Most recent ssh_user used for this node_id in BashCraft's session state, if valid.
+    2. Lowercase user prefix if node_id matches `<user>-HP-...` / `<user>-laptop...` only when matching
+       a safe POSIX username pattern AND explicitly requested by callers; otherwise current Host user.
+    """
+    try:
+        if state_file_path.is_file():
+            raw = json.loads(state_file_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                matching = [
+                    item for item in raw.values()
+                    if isinstance(item, dict) and str(item.get("node_id") or "") == node_id and item.get("ssh_user")
+                ]
+                matching.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+                for item in matching:
+                    cand = str(item.get("ssh_user") or "").strip()
+                    if SSH_USER_RE.match(cand):
+                        return cand
+    except Exception:
+        pass
+    return validate_ssh_user(None)
 
 
 class RemoteAdminManager:
@@ -389,6 +424,20 @@ class RemoteAdminManager:
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
+            except OSError:
+                pass
+            return
+        # Cross-process revocation (e.g. HUD revoking a pop-up window spawned in another process):
+        # Verify /proc/<pid>/cmdline still matches this exact session_id to prevent PID-reuse hazards.
+        lease = self._sessions.get(session_id)
+        pid = lease.pid if lease is not None else None
+        if pid and isinstance(pid, int) and pid > 1:
+            cmdline_path = Path(f"/proc/{pid}/cmdline")
+            try:
+                if cmdline_path.is_file():
+                    raw_cmd = cmdline_path.read_bytes().decode("utf-8", errors="ignore")
+                    if session_id in raw_cmd:
+                        os.kill(pid, 15)  # SIGTERM
             except OSError:
                 pass
 
@@ -658,6 +707,102 @@ class RemoteAdminManager:
                 f"Session {session_id} is not active (status={lease.status}). Explicit operator approval is required."
             )
         return lease
+
+    def launch_tunnel_console(
+        self,
+        session_id: str,
+        *,
+        identity_file: Optional[str] = None,
+        dry_run: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Pop up a standalone desktop terminal window running the specialized
+        BashCraft Remote Admin Tunnel console (`bashcraft tunnel <session_id>`),
+        providing multiplexed key-only LAN SSH, remote kernel commands, local CLI
+        invocation, and an interactive local AI Co-Pilot.
+        """
+        with self._lock:
+            lease = self._require_active_lease_locked(session_id, now=now)
+            ssh_argv = self.build_ssh_argv(lease, interactive=True, identity_file=identity_file)
+            py_bin = sys.executable or shutil.which("python3") or "/usr/bin/python3"
+            tunnel_argv: List[str] = [py_bin, "-m", "bashcraft.cli", "tunnel", lease.session_id]
+            if identity_file:
+                clean_id = str(identity_file).strip()
+                if clean_id.startswith("-"):
+                    raise RemoteAdminError(f"Invalid SSH identity_file: {identity_file!r}")
+                tunnel_argv.extend(["--identity", clean_id])
+            if self.state_file_path != DEFAULT_STATE_FILE:
+                tunnel_argv.extend(["--state-file", str(self.state_file_path)])
+            if self.audit_ledger_path != DEFAULT_AUDIT_LEDGER:
+                tunnel_argv.extend(["--audit-ledger", str(self.audit_ledger_path)])
+
+            title = f"BashCraft Tunnel [{lease.session_id}] {lease.ssh_user}@{lease.node_id}"
+            term = detect_terminal_emulator()
+            if term is not None:
+                term_bin, term_flags = term
+                launch_argv = [term_bin] + [f.format(title=title) for f in term_flags] + tunnel_argv
+                mode = "popup_tunnel_window"
+            else:
+                launch_argv = tunnel_argv
+                mode = "tty_tunnel_console"
+
+            if dry_run:
+                self._append_audit(
+                    "tunnel_launch_dry_run",
+                    {
+                        "session_id": lease.session_id,
+                        "node_id": lease.node_id,
+                        "host_target": lease.host_target,
+                        "mode": mode,
+                        "argv": launch_argv,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "session_id": lease.session_id,
+                    "node_id": lease.node_id,
+                    "host_target": lease.host_target,
+                    "mode": mode,
+                    "argv": launch_argv,
+                    "ssh_argv": ssh_argv,
+                    "remaining_seconds": lease.remaining_seconds(now=now),
+                }
+
+            try:
+                proc = subprocess.Popen(launch_argv, start_new_session=True)
+            except OSError as exc:
+                self._append_audit(
+                    "tunnel_launch_failed",
+                    {"session_id": lease.session_id, "error": str(exc)},
+                )
+                return {"ok": False, "session_id": lease.session_id, "error": f"Failed to launch tunnel window: {exc}"}
+
+            lease.pid = proc.pid
+            self._procs[lease.session_id] = proc
+            self._save_sessions()
+            self._append_audit(
+                "tunnel_window_started",
+                {
+                    "session_id": lease.session_id,
+                    "node_id": lease.node_id,
+                    "host_target": lease.host_target,
+                    "mode": mode,
+                    "pid": proc.pid,
+                },
+            )
+            return {
+                "ok": True,
+                "session_id": lease.session_id,
+                "node_id": lease.node_id,
+                "host_target": lease.host_target,
+                "mode": mode,
+                "pid": proc.pid,
+                "argv": launch_argv,
+                "ssh_argv": ssh_argv,
+                "remaining_seconds": lease.remaining_seconds(now=now),
+            }
 
     def launch_interactive_terminal(
         self,
