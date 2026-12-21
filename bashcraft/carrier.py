@@ -1,7 +1,8 @@
 """
 Carrier runner module for BashCraft.
 
-Switches between OpenCode CLI, Antigravity CLI, and system subshell backends.
+Prefers Antigravity CLI (`agy`) as the primary AI consultant & engineering carrier,
+with OpenCode CLI as fallback and system Bash as final fallback.
 """
 
 from __future__ import annotations
@@ -11,12 +12,13 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
 class CarrierType(str, enum.Enum):
-    OPENCODE = "opencode"
     ANTIGRAVITY = "antigravity"
+    OPENCODE = "opencode"
     BASH = "bash"
 
 
@@ -32,20 +34,25 @@ def detect_available_carriers() -> Dict[CarrierType, CarrierInfo]:
     """Inspects the local system for installed CLI carrier harnesses."""
     out: Dict[CarrierType, CarrierInfo] = {}
 
-    # 1. OpenCode CLI
+    # 1. Antigravity CLI (`agy`, primary preferred carrier)
+    local_agy = Path.home() / ".local" / "bin" / "agy"
+    antigravity_bin = (
+        shutil.which("agy")
+        or (str(local_agy) if local_agy.is_file() and os.access(local_agy, os.X_OK) else None)
+        or shutil.which("antigravity")
+    )
+    out[CarrierType.ANTIGRAVITY] = CarrierInfo(
+        carrier_type=CarrierType.ANTIGRAVITY,
+        binary_path=antigravity_bin,
+        available=bool(antigravity_bin and os.path.isfile(antigravity_bin)),
+    )
+
+    # 2. OpenCode CLI (fallback carrier)
     opencode_bin = shutil.which("opencode") or shutil.which("open-code")
     out[CarrierType.OPENCODE] = CarrierInfo(
         carrier_type=CarrierType.OPENCODE,
         binary_path=opencode_bin,
         available=bool(opencode_bin and os.path.isfile(opencode_bin)),
-    )
-
-    # 2. Antigravity CLI
-    antigravity_bin = shutil.which("antigravity") or shutil.which("agy")
-    out[CarrierType.ANTIGRAVITY] = CarrierInfo(
-        carrier_type=CarrierType.ANTIGRAVITY,
-        binary_path=antigravity_bin,
-        available=bool(antigravity_bin and os.path.isfile(antigravity_bin)),
     )
 
     # 3. Direct Bash fallback
@@ -66,10 +73,10 @@ class CLICarrier:
         self._carriers = detect_available_carriers()
         if preferred_carrier and self._carriers.get(preferred_carrier, CarrierInfo(preferred_carrier, None, False)).available:
             self._active_carrier = preferred_carrier
-        elif self._carriers[CarrierType.OPENCODE].available:
-            self._active_carrier = CarrierType.OPENCODE
         elif self._carriers[CarrierType.ANTIGRAVITY].available:
             self._active_carrier = CarrierType.ANTIGRAVITY
+        elif self._carriers[CarrierType.OPENCODE].available:
+            self._active_carrier = CarrierType.OPENCODE
         else:
             self._active_carrier = CarrierType.BASH
 
@@ -107,14 +114,14 @@ class CLICarrier:
         if requires_root:
             return ["pkexec", "/bin/bash", "-c", clean_cmd]
 
+        if self._active_carrier == CarrierType.ANTIGRAVITY and self._carriers[CarrierType.ANTIGRAVITY].available:
+            bin_path = self._carriers[CarrierType.ANTIGRAVITY].binary_path or "agy"
+            return [bin_path, "-p", clean_cmd]
+
         if self._active_carrier == CarrierType.OPENCODE and self._carriers[CarrierType.OPENCODE].available:
             bin_path = self._carriers[CarrierType.OPENCODE].binary_path or "opencode"
             # Carrier mode: run fixed command in opencode runner
             return [bin_path, "run", clean_cmd]
-
-        if self._active_carrier == CarrierType.ANTIGRAVITY and self._carriers[CarrierType.ANTIGRAVITY].available:
-            bin_path = self._carriers[CarrierType.ANTIGRAVITY].binary_path or "antigravity"
-            return [bin_path, "exec", clean_cmd]
 
         return ["/bin/bash", "-c", clean_cmd]
 

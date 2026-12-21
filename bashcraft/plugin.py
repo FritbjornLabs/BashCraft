@@ -70,7 +70,7 @@ class BashCraftPlugin:
                     id="bashcraft_exec",
                     title="BashCraft Carrier: Execute Managed Command",
                     category="IT Carrier",
-                    description="Run an IT support CLI command through the active carrier (OpenCode/Antigravity/Bash) with mandatory operator approval.",
+                    description="Run an IT support CLI command through the active carrier (Antigravity `agy` primary / OpenCode fallback / Bash) with mandatory operator approval.",
                     role="host",
                     risk="privileged",
                     requires_root=True,
@@ -78,7 +78,7 @@ class BashCraftPlugin:
                         "cmd": "CLI shell command string to execute",
                         "requires_root": "Whether root privilege via pkexec is needed (default True)",
                         "source_node": "Originating node or mobile device ID",
-                        "carrier": "Optional carrier harness override (opencode, antigravity, bash)",
+                        "carrier": "Optional carrier harness override (antigravity, opencode, bash)",
                     },
                     examples=("run upgrade script", "bashcraft_exec"),
                 )
