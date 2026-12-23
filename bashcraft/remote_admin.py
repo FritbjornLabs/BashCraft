@@ -29,6 +29,7 @@ import ipaddress
 import json
 import os
 import posixpath
+import pwd
 import re
 import secrets
 import shlex
@@ -733,29 +734,267 @@ def detect_terminal_emulator() -> Optional[Tuple[str, List[str]]]:
     return None
 
 
-def infer_default_ssh_user(node_id: str, *, state_file_path: Path = DEFAULT_STATE_FILE) -> str:
+_GENERIC_NODE_PREFIXES = frozenset(
+    {
+        "laptop",
+        "desktop",
+        "workstation",
+        "ws",
+        "node",
+        "host",
+        "server",
+        "client",
+        "mobileman",
+        "phone",
+        "android",
+        "ubuntu",
+        "debian",
+        "linux",
+        "pc",
+        "vm",
+        "test",
+        "sandbox",
+        "fritshield",
+        "sentinel",
+        "fritnet",
+        "unity",
+        "bashcraft",
+        "hive",
+        "root",
+        "nobody",
+        "daemon",
+    }
+)
+COMMON_LAN_SSH_USERS: Tuple[str, ...] = ("ubuntu", "debian", "admin", "fritshield", "user")
+
+
+def session_has_verified_ssh_auth(session_item: Dict[str, Any]) -> bool:
+    """
+    Return True only if a recorded BashCraft session actually authenticated over SSH
+    (at least one remote command or file transfer exited with returncode == 0).
+    Prevents failed `Permission denied` (rc=255) sessions from poisoning future username inference.
+    """
+    if not isinstance(session_item, dict):
+        return False
+    for cmd in session_item.get("commands_run") or []:
+        if isinstance(cmd, dict) and cmd.get("returncode") == 0:
+            return True
+    for xfer in session_item.get("transfers") or []:
+        if isinstance(xfer, dict) and xfer.get("returncode") == 0:
+            return True
+    return False
+
+
+def _extract_hostname_user_prefix(node_id: str) -> Optional[str]:
+    clean = str(node_id or "").strip()
+    if clean.lower().endswith(".local"):
+        clean = clean[:-6]
+    if "-" in clean:
+        prefix = clean.split("-", 1)[0].strip()
+        if (
+            prefix
+            and prefix.islower()
+            and len(prefix) >= 2
+            and prefix not in _GENERIC_NODE_PREFIXES
+            and SSH_USER_RE.match(prefix)
+        ):
+            return prefix
+    return None
+
+
+def _read_reported_ssh_user_from_snapshot(
+    node_id: str,
+    *,
+    hive_snapshot_path: Path = DEFAULT_HIVE_SNAPSHOT,
+) -> Optional[str]:
+    if not hive_snapshot_path.is_file():
+        return None
+    try:
+        snap = json.loads(hive_snapshot_path.read_text(encoding="utf-8"))
+        for section in ("connected_nodes", "registered_nodes"):
+            for item in snap.get(section) or []:
+                if not isinstance(item, dict) or str(item.get("node_id") or "") != node_id:
+                    continue
+                sec = item.get("security_telemetry") if isinstance(item.get("security_telemetry"), dict) else {}
+                for raw in (item.get("ssh_user"), sec.get("ssh_user"), sec.get("primary_user")):
+                    cand = str(raw or "").strip()
+                    if cand and SSH_USER_RE.match(cand):
+                        return cand
+    except Exception:
+        pass
+    return None
+
+
+def probe_lan_ssh_user(
+    host_target: str,
+    candidates: Sequence[str],
+    *,
+    ssh_port: int = 22,
+    identity_file: Optional[str] = None,
+    timeout_sec: float = 2.5,
+) -> Optional[str]:
+    """
+    Fast, zero-shell BatchMode key-only probe across candidate usernames on a validated
+    LAN host so generic-hostname nodes (e.g. `fritshield-node-test` with login `ubuntu`)
+    automatically resolve the authorized account without password prompts.
+    """
+    try:
+        target = validate_lan_target(host_target)
+        port = validate_ssh_port(ssh_port)
+    except RemoteAdminError:
+        return None
+
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return None
+
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for raw in candidates:
+        cand = str(raw or "").strip()
+        if cand and cand not in seen and SSH_USER_RE.match(cand):
+            seen.add(cand)
+            ordered.append(cand)
+    if not ordered:
+        return None
+
+    id_flags: List[str] = []
+    if identity_file:
+        clean_id = str(identity_file).strip()
+        if clean_id.startswith("-"):
+            return None
+        id_flags = ["-i", clean_id, "-o", "IdentitiesOnly=yes"]
+
+    for cand in ordered:
+        argv: List[str] = [
+            ssh_bin,
+            "-p",
+            str(port),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PubkeyAuthentication=yes",
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "KbdInteractiveAuthentication=no",
+            "-o",
+            "ChallengeResponseAuthentication=no",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "Tunnel=no",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            *id_flags,
+            "--",
+            f"{cand}@{target}",
+            "true",
+        ]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+            if proc.returncode == 0:
+                return cand
+            err_low = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+            if any(
+                net_err in err_low
+                for net_err in (
+                    "no route to host",
+                    "connection refused",
+                    "network is unreachable",
+                    "connection timed out",
+                    "operation timed out",
+                    "could not resolve hostname",
+                    "name or service not known",
+                )
+            ):
+                # Target host/sshd itself is unreachable — don't waste time probing further users.
+                return None
+        except subprocess.TimeoutExpired:
+            return None
+        except OSError:
+            return None
+    return None
+
+
+def infer_default_ssh_user(
+    node_id: str,
+    *,
+    state_file_path: Path = DEFAULT_STATE_FILE,
+    hive_snapshot_path: Path = DEFAULT_HIVE_SNAPSHOT,
+    host_target: Optional[str] = None,
+    ssh_port: int = 22,
+    probe_lan: bool = False,
+) -> str:
     """
     Pick a smart default SSH username for a paired node:
-    1. Most recent ssh_user used for this node_id in BashCraft's session state, if valid.
-    2. Lowercase user prefix if node_id matches `<user>-HP-...` / `<user>-laptop...` only when matching
-       a safe POSIX username pattern AND explicitly requested by callers; otherwise current Host user.
+    1. Telemetry-reported `ssh_user` from `hive_snapshot.json`, if present.
+    2. Most recent *verified* `ssh_user` (at least one rc=0 command/transfer) for `node_id`
+       in BashCraft's session state (ignoring failed Permission-denied attempts).
+    3. Leading username prefix if `node_id` matches `<user>-<device>` (e.g. `aaron-HP-Laptop...`).
+    4. Optional fast key-only BatchMode LAN probe across candidate usernames when `probe_lan=True`.
+    5. Current local Host username fallback.
     """
+    reported = _read_reported_ssh_user_from_snapshot(node_id, hive_snapshot_path=hive_snapshot_path)
+    if reported:
+        return reported
+
+    verified_cand: Optional[str] = None
     try:
         if state_file_path.is_file():
             raw = json.loads(state_file_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 matching = [
-                    item for item in raw.values()
-                    if isinstance(item, dict) and str(item.get("node_id") or "") == node_id and item.get("ssh_user")
+                    item
+                    for item in raw.values()
+                    if isinstance(item, dict)
+                    and str(item.get("node_id") or "") == node_id
+                    and item.get("ssh_user")
+                    and session_has_verified_ssh_auth(item)
                 ]
                 matching.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
                 for item in matching:
                     cand = str(item.get("ssh_user") or "").strip()
                     if SSH_USER_RE.match(cand):
-                        return cand
+                        verified_cand = cand
+                        break
     except Exception:
         pass
-    return validate_ssh_user(None)
+
+    if verified_cand:
+        return verified_cand
+
+    prefix_cand = _extract_hostname_user_prefix(node_id)
+    local_user = validate_ssh_user(None)
+
+    if probe_lan:
+        resolved_target = host_target
+        if not resolved_target:
+            try:
+                resolved_target, _ = resolve_node_target(node_id, hive_snapshot_path=hive_snapshot_path)
+            except RemoteAdminError:
+                resolved_target = None
+        if resolved_target:
+            candidates: List[str] = []
+            if prefix_cand:
+                candidates.append(prefix_cand)
+            candidates.append(local_user)
+            candidates.extend(COMMON_LAN_SSH_USERS)
+            probed = probe_lan_ssh_user(resolved_target, candidates, ssh_port=ssh_port)
+            if probed:
+                return probed
+
+    if prefix_cand:
+        return prefix_cand
+    return local_user
 
 
 class RemoteAdminManager:
@@ -976,7 +1215,6 @@ class RemoteAdminManager:
         Always starts in `pending_approval` status — never executes autonomously.
         """
         clean_nid = validate_node_id(node_id)
-        clean_user = validate_ssh_user(ssh_user)
         clean_port = validate_ssh_port(ssh_port)
         clean_ttl = max(MIN_TTL_MINUTES, min(MAX_TTL_MINUTES, int(ttl_minutes)))
         clean_reason = str(reason or "Operator intervention").strip()[:240]
@@ -989,6 +1227,19 @@ class RemoteAdminManager:
         else:
             resolved_host, resolution_src = resolve_node_target(
                 clean_nid, hive_snapshot_path=self.hive_snapshot_path
+            )
+
+        raw_user = str(ssh_user or "").strip()
+        if raw_user:
+            clean_user = validate_ssh_user(raw_user)
+        else:
+            clean_user = infer_default_ssh_user(
+                clean_nid,
+                state_file_path=self.state_file_path,
+                hive_snapshot_path=self.hive_snapshot_path,
+                host_target=resolved_host,
+                ssh_port=clean_port,
+                probe_lan=self._persist_state,
             )
 
         clean_remote_cmd: Optional[str] = None

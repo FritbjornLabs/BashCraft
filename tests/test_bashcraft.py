@@ -829,6 +829,101 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         )
         self.assertEqual(rc_cli, 0)
 
+    def test_ssh_user_inference_ignores_failed_sessions_and_probes_generic_nodes(self):
+        import json
+        from unittest.mock import MagicMock, patch
+        from bashcraft.remote_admin import infer_default_ssh_user
+        from bashcraft.tunnel_shell import BashCraftTunnelShell
+
+        # 1. Poisoned rc=255 session as 'someone' must NOT override earlier verified rc=0 'aaron' session
+        self.state.write_text(
+            json.dumps(
+                {
+                    "rem-good": {
+                        "session_id": "rem-good",
+                        "node_id": "aaron-HP-Laptop-14-fq0xxx",
+                        "host_target": "192.168.12.115",
+                        "ssh_user": "aaron",
+                        "ssh_port": 22,
+                        "reason": "ok",
+                        "requested_by": "operator",
+                        "ttl_minutes": 15,
+                        "status": "closed",
+                        "created_at": 1000.0,
+                        "commands_run": [{"command": "uptime", "returncode": 0}],
+                    },
+                    "rem-poisoned": {
+                        "session_id": "rem-poisoned",
+                        "node_id": "aaron-HP-Laptop-14-fq0xxx",
+                        "host_target": "192.168.12.115",
+                        "ssh_user": "someone",
+                        "ssh_port": 22,
+                        "reason": "failed",
+                        "requested_by": "operator",
+                        "ttl_minutes": 15,
+                        "status": "closed",
+                        "created_at": 2000.0,
+                        "commands_run": [{"command": "uptime", "returncode": 255}],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        inferred = infer_default_ssh_user(
+            "aaron-HP-Laptop-14-fq0xxx",
+            state_file_path=self.state,
+            hive_snapshot_path=self.snapshot,
+        )
+        self.assertEqual(inferred, "aaron")
+
+        # 2. Generic node name ('fritshield-node-test') uses BatchMode LAN probe to discover 'ubuntu'
+        def _fake_probe_run(argv, **kwargs):
+            target_arg = argv[-2]
+            if target_arg == "ubuntu@192.168.12.191":
+                return MagicMock(returncode=0, stdout="", stderr="")
+            return MagicMock(returncode=255, stdout="", stderr="Permission denied (publickey,password).")
+
+        with patch("bashcraft.remote_admin.subprocess.run", side_effect=_fake_probe_run):
+            probed_user = infer_default_ssh_user(
+                "fritshield-node-test",
+                state_file_path=self.state,
+                hive_snapshot_path=self.snapshot,
+                host_target="192.168.12.191",
+                probe_lan=True,
+            )
+        self.assertEqual(probed_user, "ubuntu")
+
+        # 3. TunnelShell auto-recovers if opened with wrong user ('someone') and switches to 'ubuntu'
+        mgr = self._make_mgr()
+        lease = mgr.request_intervention(
+            "fritshield-node-test",
+            host_target="192.168.12.191",
+            ssh_user="someone",
+            ttl_minutes=15,
+            reason="auto-recover test",
+        )
+        mgr.approve_session(lease.session_id, approved_by="host_operator")
+        outputs = []
+        shell = BashCraftTunnelShell(mgr, lease.session_id, output_fn=outputs.append)
+
+        def _fake_connect_and_probe(argv, **kwargs):
+            user_host = next((a for a in argv if "@192.168.12.191" in a), "")
+            if user_host.startswith("ubuntu@"):
+                return MagicMock(returncode=0, stdout="fritshield-node-test\nLinux 6.8\n/home/ubuntu\n", stderr="")
+            return MagicMock(
+                returncode=255,
+                stdout="",
+                stderr="someone@192.168.12.191: Permission denied (publickey,password).",
+            )
+
+        with (
+            patch("bashcraft.tunnel_shell.subprocess.run", side_effect=_fake_connect_and_probe),
+            patch("bashcraft.remote_admin.subprocess.run", side_effect=_fake_connect_and_probe),
+        ):
+            ok = shell.connect_tunnel()
+        self.assertTrue(ok)
+        self.assertEqual(mgr.get_session(lease.session_id).ssh_user, "ubuntu")
+
 
 if __name__ == "__main__":
     unittest.main()
