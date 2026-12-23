@@ -37,11 +37,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .carrier import CLICarrier, CarrierType
 from .remote_admin import (
+    COMMON_LAN_SSH_USERS,
     DEFAULT_HIVE_SNAPSHOT,
     RemoteAdminError,
     RemoteAdminManager,
     RemoteSessionLease,
+    _extract_hostname_user_prefix,
     control_socket_path,
+    probe_lan_ssh_user,
     validate_no_reverse_transfer,
     validate_remote_command,
     validate_ssh_user,
@@ -415,10 +418,64 @@ class BashCraftTunnelShell:
                 else:
                     info_lines = lines
                 info = " | ".join(info_lines)
+                with self.mgr._lock:
+                    if not any(
+                        isinstance(c, dict) and c.get("returncode") == 0 for c in lease.commands_run
+                    ):
+                        lease.commands_run.append(
+                            {
+                                "ts": round(time.time(), 3),
+                                "command": ":connect_probe",
+                                "returncode": 0,
+                                "output_preview": info[:240],
+                            }
+                        )
+                        self.mgr._save_sessions()
                 self._out(_c("1;32", f"[TUNNEL ONLINE] Connected to {lease.ssh_user}@{lease.host_target}:{lease.ssh_port} ({info})"))
                 self._record_context("connect_probe", 0, info)
                 return True
             err = (proc.stderr or proc.stdout or f"ssh exited rc={proc.returncode}").strip()
+            if "permission denied" in err.lower():
+                alt_candidates: List[str] = []
+                node_ctx = self._read_node_hive_context(lease.node_id)
+                sec_ctx = node_ctx.get("security_telemetry") if isinstance(node_ctx.get("security_telemetry"), dict) else {}
+                for raw_c in (
+                    node_ctx.get("ssh_user"),
+                    sec_ctx.get("ssh_user"),
+                    _extract_hostname_user_prefix(lease.node_id),
+                    *COMMON_LAN_SSH_USERS,
+                ):
+                    c_str = str(raw_c or "").strip()
+                    if c_str and c_str != lease.ssh_user and c_str not in alt_candidates:
+                        alt_candidates.append(c_str)
+                recovered_user = probe_lan_ssh_user(
+                    lease.host_target,
+                    alt_candidates,
+                    ssh_port=lease.ssh_port,
+                    identity_file=self.identity_file,
+                )
+                if recovered_user and recovered_user != lease.ssh_user:
+                    old_user = lease.ssh_user
+                    with self.mgr._lock:
+                        lease.ssh_user = recovered_user
+                        self.mgr._save_sessions()
+                        self.mgr._append_audit(
+                            "session_user_auto_discovered",
+                            {
+                                "session_id": lease.session_id,
+                                "node_id": lease.node_id,
+                                "old_user": old_user,
+                                "new_user": recovered_user,
+                            },
+                        )
+                    self._out(
+                        _c(
+                            "1;36",
+                            f"[*] Auto-detected authorized SSH user '{recovered_user}' on {lease.host_target} "
+                            f"(replacing '{old_user}'); retrying handshake...",
+                        )
+                    )
+                    return self.connect_tunnel()
             self.connected = False
             self.last_connect_error = err
             self._out(_c("1;33", f"[TUNNEL STANDBY] SSH handshake failed for {lease.ssh_user}@{lease.host_target}:{lease.ssh_port}:"))
