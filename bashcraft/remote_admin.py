@@ -939,7 +939,7 @@ def infer_default_ssh_user(
     1. Telemetry-reported `ssh_user` from `hive_snapshot.json`, if present.
     2. Most recent *verified* `ssh_user` (at least one rc=0 command/transfer) for `node_id`
        in BashCraft's session state (ignoring failed Permission-denied attempts).
-    3. Leading username prefix if `node_id` matches `<user>-<device>` (e.g. `alice-ws-Laptop...`).
+    3. Leading username prefix if `node_id` matches `<user>-<device>` (e.g. `alice-workstation-01`).
     4. Optional fast key-only BatchMode LAN probe across candidate usernames when `probe_lan=True`.
     5. Current local Host username fallback.
     """

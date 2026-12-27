@@ -277,7 +277,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="Pop-up specialized tunnel test",
@@ -311,7 +311,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="Interactive tunnel shell test",
@@ -349,7 +349,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
             self.assertIn("PubkeyAuthentication=yes", called_argv)
             self.assertIn("ControlMaster=auto", called_argv)
             self.assertIn("--", called_argv)
-            self.assertIn("alice@192.0.2.115", called_argv)
+            self.assertIn("alice@198.51.100.15", called_argv)
             self.assertTrue(any("Linux alice-ws" in o for o in outputs))
 
         # AI Co-Pilot deterministic fallback suggests concrete runnable commands
@@ -371,7 +371,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="Stateful CWD test",
@@ -466,10 +466,10 @@ class TestRemoteAdminIntervention(unittest.TestCase):
 
         # Reject remote source specs, flag injection, missing files, maintainer scripts & private keys
         for bad_src in (
-            "alice@192.0.2.115:/etc/passwd",
-            "192.0.2.115:secret.txt",
-            "scp://alice@192.0.2.115/tmp/x",
-            "sftp://alice@192.0.2.115/tmp/x",
+            "alice@198.51.100.15:/etc/passwd",
+            "198.51.100.15:secret.txt",
+            "scp://alice@198.51.100.15/tmp/x",
+            "sftp://alice@198.51.100.15/tmp/x",
             "-oProxyCommand=id",
             str(self.tmp_dir / "does_not_exist.txt"),
         ):
@@ -517,27 +517,27 @@ class TestRemoteAdminIntervention(unittest.TestCase):
 
         # One-way :local command validator blocks Node -> Host pulls while permitting safe Host commands
         for bad_local in (
-            "sftp alice@192.0.2.115",
-            "scp alice@192.0.2.115:/etc/hosts .",
+            "sftp alice@198.51.100.15",
+            "scp alice@198.51.100.15:/etc/hosts .",
             "scp -P 22 $BASHCRAFT_TUNNEL_TARGET:/home/alice/secret.txt ./loot.txt",
-            "rsync -av alice@192.0.2.115:/home/alice/docs/ ./loot/",
+            "rsync -av alice@198.51.100.15:/home/alice/docs/ ./loot/",
             "scp -3 a@192.168.1.2:/x b@192.168.1.3:/y",
-            "ssh -R 9000:127.0.0.1:22 alice@192.0.2.115",
-            "ssh alice@192.0.2.115 'cat /etc/passwd' > loot.txt",
-            "ssh alice@192.0.2.115 'tar cz /etc' | tar xz",
-            "curl http://192.0.2.115:8000/secret -o loot",
+            "ssh -R 9000:127.0.0.1:22 alice@198.51.100.15",
+            "ssh alice@198.51.100.15 'cat /etc/passwd' > loot.txt",
+            "ssh alice@198.51.100.15 'tar cz /etc' | tar xz",
+            "curl http://198.51.100.15:8000/secret -o loot",
         ):
             with self.assertRaises(RemoteAdminError, msg=f"Should block reverse local command {bad_local!r}"):
-                validate_no_reverse_transfer(bad_local, host_target="192.0.2.115")
+                validate_no_reverse_transfer(bad_local, host_target="198.51.100.15")
 
         for ok_local in (
             "ls -la",
             "ssh-add -l",
-            "ssh-copy-id alice@192.0.2.115",
+            "ssh-copy-id alice@198.51.100.15",
             "curl -fsS http://127.0.0.1:8797/api/v1/health",
-            "scp ./package.deb alice@192.0.2.115:/tmp/",
+            "scp ./package.deb alice@198.51.100.15:/tmp/",
         ):
-            self.assertEqual(validate_no_reverse_transfer(ok_local, host_target="192.0.2.115"), ok_local)
+            self.assertEqual(validate_no_reverse_transfer(ok_local, host_target="198.51.100.15"), ok_local)
 
     def test_send_file_reuses_existing_ssh_control_master_and_audits(self):
         from unittest.mock import MagicMock, patch
@@ -546,7 +546,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="One-way transfer test",
@@ -585,7 +585,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         self.assertIn("ClearAllForwardings=yes", dry["argv"])
         self.assertIn(f"ControlPath={fake_sock}", dry["argv"])
         self.assertEqual(dry["argv"][-2], str(payload_file.resolve()))
-        self.assertEqual(dry["argv"][-1], "alice@192.0.2.115:/tmp/installer.deb")
+        self.assertEqual(dry["argv"][-1], "alice@198.51.100.15:/tmp/installer.deb")
         self.assertEqual(len(dry["sha256"]), 64)
 
         # Real mocked send verifies live ControlMaster check & reuse + audit chain + legacy -O fallback
@@ -612,7 +612,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         self.assertEqual(res["protocol"], "scp_legacy_over_ssh_mux")
         self.assertEqual(len(calls), 3)  # ssh -O check, scp SFTP attempt, scp -O fallback
         self.assertIn("-O", calls[2])
-        self.assertIn("alice@192.0.2.115:'/home/alice/My Docs/installer.deb'", calls[2][-1])
+        self.assertIn("alice@198.51.100.15:'/home/alice/My Docs/installer.deb'", calls[2][-1])
 
         # Verify lease tracks transfers and SHA-256 audit chain remains intact
         updated = mgr.get_session(lease.session_id, now=3015.0)
@@ -629,7 +629,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="Tunnel one-way transfer shell test",
@@ -652,8 +652,8 @@ class TestRemoteAdminIntervention(unittest.TestCase):
             ":download /var/log/syslog",
             ":fetch notes.txt",
             ":recv file.bin",
-            ":local sftp alice@192.0.2.115",
-            ":local scp alice@192.0.2.115:/etc/hosts .",
+            ":local sftp alice@198.51.100.15",
+            ":local scp alice@198.51.100.15:/etc/hosts .",
         ):
             outputs.clear()
             self.assertTrue(shell.handle_line(reverse_cmd))
@@ -667,7 +667,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
             self.assertTrue(called_argv[0].endswith("scp"))
             self.assertIn(f"ControlPath={shell.control_sock}", called_argv)
             self.assertEqual(called_argv[-2], str(sample.resolve()))
-            self.assertEqual(called_argv[-1], "alice@192.0.2.115:/home/alice/Downloads")
+            self.assertEqual(called_argv[-1], "alice@198.51.100.15:/home/alice/Downloads")
             self.assertTrue(any("SENT Host -> Node" in o for o in outputs))
 
         # `:history` and `:status` reflect the transfer
@@ -681,7 +681,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         # CLI `bashcraft send --dry-run` works and `bashcraft get` / `pull` are blocked
         from bashcraft.cli import main
 
-        rc_blocked = main(["get", "alice@192.0.2.115:/etc/passwd"])
+        rc_blocked = main(["get", "alice@198.51.100.15:/etc/passwd"])
         self.assertEqual(rc_blocked, 2)
         rc_pull = main(["pull", "/tmp/x"])
         self.assertEqual(rc_pull, 2)
@@ -710,7 +710,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "alice-workstation-01",
-            host_target="192.0.2.115",
+            host_target="198.51.100.15",
             ssh_user="alice",
             ttl_minutes=15,
             reason="Multi-GB backup container transfer test",
@@ -771,7 +771,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         rsh_idx = dry_rsync["argv"].index("-e") + 1
         self.assertIn("ForwardAgent=no", dry_rsync["argv"][rsh_idx])
         self.assertIn(f"ControlPath={fake_sock}", dry_rsync["argv"][rsh_idx])
-        self.assertEqual(dry_rsync["argv"][-1], "alice@192.0.2.115:/home/alice/My Backups/drive_backup.zip")
+        self.assertEqual(dry_rsync["argv"][-1], "alice@198.51.100.15:/home/alice/My Backups/drive_backup.zip")
 
         # 4. If remote node lacks rsync (rc=127), automatically falls back to scp over same tunnel
         fallback_progs = []
@@ -835,14 +835,14 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         from bashcraft.remote_admin import infer_default_ssh_user
         from bashcraft.tunnel_shell import BashCraftTunnelShell
 
-        # 1. Poisoned rc=255 session as 'someone' must NOT override earlier verified rc=0 'alice' session
+        # 1. Poisoned rc=255 session as 'operator' must NOT override earlier verified rc=0 'alice' session
         self.state.write_text(
             json.dumps(
                 {
                     "rem-good": {
                         "session_id": "rem-good",
                         "node_id": "alice-workstation-01",
-                        "host_target": "192.0.2.115",
+                        "host_target": "198.51.100.15",
                         "ssh_user": "alice",
                         "ssh_port": 22,
                         "reason": "ok",
@@ -855,7 +855,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
                     "rem-poisoned": {
                         "session_id": "rem-poisoned",
                         "node_id": "alice-workstation-01",
-                        "host_target": "192.0.2.115",
+                        "host_target": "198.51.100.15",
                         "ssh_user": "someone",
                         "ssh_port": 22,
                         "reason": "failed",
@@ -879,7 +879,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         # 2. Generic node name ('fritshield-node-test') uses BatchMode LAN probe to discover 'ubuntu'
         def _fake_probe_run(argv, **kwargs):
             target_arg = argv[-2]
-            if target_arg == "ubuntu@192.0.2.191":
+            if target_arg == "ubuntu@198.51.100.19":
                 return MagicMock(returncode=0, stdout="", stderr="")
             return MagicMock(returncode=255, stdout="", stderr="Permission denied (publickey,password).")
 
@@ -888,7 +888,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
                 "fritshield-node-test",
                 state_file_path=self.state,
                 hive_snapshot_path=self.snapshot,
-                host_target="192.0.2.191",
+                host_target="198.51.100.19",
                 probe_lan=True,
             )
         self.assertEqual(probed_user, "ubuntu")
@@ -897,7 +897,7 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         mgr = self._make_mgr()
         lease = mgr.request_intervention(
             "fritshield-node-test",
-            host_target="192.0.2.191",
+            host_target="198.51.100.19",
             ssh_user="someone",
             ttl_minutes=15,
             reason="auto-recover test",
@@ -907,13 +907,13 @@ class TestRemoteAdminIntervention(unittest.TestCase):
         shell = BashCraftTunnelShell(mgr, lease.session_id, output_fn=outputs.append)
 
         def _fake_connect_and_probe(argv, **kwargs):
-            user_host = next((a for a in argv if "@192.0.2.191" in a), "")
+            user_host = next((a for a in argv if "@198.51.100.19" in a), "")
             if user_host.startswith("ubuntu@"):
                 return MagicMock(returncode=0, stdout="fritshield-node-test\nLinux 6.8\n/home/ubuntu\n", stderr="")
             return MagicMock(
                 returncode=255,
                 stdout="",
-                stderr="someone@192.0.2.191: Permission denied (publickey,password).",
+                stderr="someone@198.51.100.19: Permission denied (publickey,password).",
             )
 
         with (
